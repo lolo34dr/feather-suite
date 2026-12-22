@@ -67,9 +67,9 @@ cargo test --workspace --locked
 .\scripts\smoke-windows.ps1
 ```
 
-Run the smoke script after packaging, in an interactive Windows session. It checks executable launches, Unicode paths, file errors, and basic operations on both local and extracted builds. The MP3 and MP4 fixtures are synthetic test inputs and stay outside the downloads.
+Run the smoke script after packaging, in an interactive Windows session. It checks executable launches, Unicode paths, file errors, and basic operations on both local and extracted builds. The synthetic media fixtures stay outside the downloads. Windows tests verify decoding separately from playback, which needs working audio and video outputs.
 
-The [Windows build workflow](https://github.com/lolo34dr/feather-suite/actions/workflows/windows.yml) packages build artifacts and reports executable and ZIP sizes. It compares default release binaries against size optimization, LTO, and symbol stripping on the same runner. Cold launch and idle private memory are unmeasured.
+The [Windows build workflow](https://github.com/lolo34dr/feather-suite/actions/workflows/windows.yml) packages build artifacts and reports executable and ZIP sizes. It compares default release binaries against size optimization, LTO, and symbol stripping on the same runner. The GUI checks record first launch time and idle private memory on the runner. Filesystem caches are uncontrolled.
 
 To prepare a release, run **Prepare portable release** with a version tag that already exists and matches the Cargo package versions. The workflow checks the tagged build and creates a draft GitHub Release. Publish the draft from GitHub after reviewing it.
 

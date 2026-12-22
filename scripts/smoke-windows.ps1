@@ -259,6 +259,13 @@ try {
                 Write-Host "Verified playback for $([IO.Path]::GetFileName($media))."
                 Command $window 2
                 Wait-For 'media pause' { [FeatherWindow]::Text($play) -ceq 'Play' } | Out-Null
+                $seek = [FeatherWindow]::GetDlgItem($window, 10)
+                # TBM_SETPOS at 60%, followed by WM_HSCROLL / TB_THUMBPOSITION.
+                [void][FeatherWindow]::PostMessage($seek, 0x405, [IntPtr]1, [IntPtr]6000)
+                [void][FeatherWindow]::PostMessage($window, 0x114, [IntPtr]4, $seek)
+                Wait-For 'paused media to seek to 60 percent' {
+                    [FeatherWindow]::Text($status) -match '^0:0[23] / 0:0[45]$'
+                } | Out-Null
             }
         }
         Invoke-Smoke "$directory/feather-media.exe" $text ${function:Check-Error}

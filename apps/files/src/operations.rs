@@ -115,7 +115,9 @@ fn shell_operation(
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(from).as_ptr()), None)?;
             let operation: IFileOperation =
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-            operation.SetOwnerWindow(HWND(window.raw()))?;
+            if !window.raw().is_null() {
+                operation.SetOwnerWindow(HWND(window.raw()))?;
+            }
             let sink = Progress {
                 result: Cell::new(None),
             };
@@ -197,6 +199,16 @@ struct Progress {
     result: Cell<Option<HRESULT>>,
 }
 
+impl Progress {
+    fn record_result(&self, hr: HRESULT, output: Option<&IShellItem>) {
+        self.result.set(Some(if hr.is_ok() && output.is_none() {
+            E_FAIL
+        } else {
+            hr
+        }));
+    }
+}
+
 impl IFileOperationProgressSink_Impl for Progress_Impl {
     fn StartOperations(&self) -> windows::core::Result<()> {
         Ok(())
@@ -238,9 +250,9 @@ impl IFileOperationProgressSink_Impl for Progress_Impl {
         _: Option<&IShellItem>,
         _: &PCWSTR,
         hr: HRESULT,
-        _: Option<&IShellItem>,
+        output: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        self.result.set(Some(hr));
+        self.record_result(hr, output);
         Ok(())
     }
     fn PreCopyItem(
@@ -259,9 +271,9 @@ impl IFileOperationProgressSink_Impl for Progress_Impl {
         _: Option<&IShellItem>,
         _: &PCWSTR,
         hr: HRESULT,
-        _: Option<&IShellItem>,
+        output: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        self.result.set(Some(hr));
+        self.record_result(hr, output);
         Ok(())
     }
     fn PreDeleteItem(&self, flags: u32, _: Option<&IShellItem>) -> windows::core::Result<()> {
@@ -280,11 +292,7 @@ impl IFileOperationProgressSink_Impl for Progress_Impl {
         hr: HRESULT,
         recycled: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        self.result.set(Some(if hr.is_ok() && recycled.is_none() {
-            E_FAIL
-        } else {
-            hr
-        }));
+        self.record_result(hr, recycled);
         Ok(())
     }
     fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
@@ -313,5 +321,60 @@ impl IFileOperationProgressSink_Impl for Progress_Impl {
     }
     fn ResumeTimer(&self) -> windows::core::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempFolder(PathBuf);
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shell_transfers_preserve_conflicting_files() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = TempFolder(std::env::temp_dir().join(format!(
+            "Feather file operations {} {stamp}",
+            std::process::id()
+        )));
+        fs::create_dir(&base.0).unwrap();
+        let target = base.0.join("café destination");
+        let window = Window::default();
+        Operation::Create(target.clone()).run(window).unwrap();
+        let original = base.0.join("café file.txt");
+        fs::write(&original, b"source").unwrap();
+        let renamed = base.0.join("café renamed.txt");
+        Operation::Rename(original.clone(), renamed.clone())
+            .run(window)
+            .unwrap();
+        assert!(!original.exists());
+        let transfer = |moving| {
+            Operation::Transfer {
+                from: renamed.clone(),
+                folder: target.clone(),
+                moving,
+            }
+            .run(window)
+        };
+        transfer(false).unwrap();
+        let copy = target.join(renamed.file_name().unwrap());
+        assert_eq!(fs::read(&copy).unwrap(), b"source");
+        fs::write(&copy, b"keep this").unwrap();
+        assert!(transfer(true).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), b"keep this");
+        assert_eq!(fs::read(&renamed).unwrap(), b"source");
+        fs::remove_file(&copy).unwrap();
+        transfer(true).unwrap();
+        assert!(!renamed.exists());
+        assert_eq!(fs::read(&copy).unwrap(), b"source");
     }
 }
