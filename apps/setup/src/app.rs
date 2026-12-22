@@ -21,6 +21,7 @@ struct Setup {
     uninstall: Cell<Window>,
     close: Cell<Window>,
     status: Cell<Window>,
+    progress: Cell<Window>,
     job: RefCell<Option<SetupJob>>,
 }
 
@@ -35,6 +36,16 @@ impl Setup {
         self.install.get().enable(!busy);
         self.uninstall.get().enable(!busy);
         self.close.get().enable(!busy);
+        self.progress.get().show(busy);
+        // SAFETY: Progress messages use scalar state and interval parameters.
+        unsafe {
+            SendMessageW(
+                self.progress.get().raw(),
+                PBM_SETMARQUEE,
+                usize::from(busy),
+                45,
+            );
+        }
     }
 
     fn begin(&self, window: Window, selected: Option<Options>) {
@@ -72,6 +83,9 @@ impl Setup {
         self.status
             .get()
             .place(margin, scale(236), width, buttons - scale(244));
+        self.progress
+            .get()
+            .place(margin, buttons - scale(24), width, scale(12));
         self.settings
             .get()
             .place(margin + scale(216), buttons, scale(146), scale(28));
@@ -91,6 +105,10 @@ impl Setup {
 }
 
 impl App for Setup {
+    fn min_size(&self) -> (i32, i32) {
+        (480, 390)
+    }
+
     fn message(&self, window: Window, msg: u32, w: WPARAM, _: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_CREATE => {
@@ -114,6 +132,8 @@ impl App for Setup {
                     SendMessageW(self.desktop.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
                     SendMessageW(self.explorer.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
                 }
+                self.progress.set(window.child("msctls_progress32", "", 32, PBS_MARQUEE, 0));
+                self.progress.get().show(false);
                 self.layout(window);
             }
             WM_SIZE => self.layout(window),

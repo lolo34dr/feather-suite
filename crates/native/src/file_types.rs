@@ -1,4 +1,4 @@
-// The per-user registrations advertise the baseline formats supplied by Windows.
+// The per-user registrations advertise formats available through Feather and baseline Windows codecs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FileApp {
     Text,
@@ -60,11 +60,12 @@ pub fn association_types(app: FileApp) -> &'static [&'static str] {
     match app {
         FileApp::Text => &[".txt", ".log", ".md", ".ini", ".csv", ".json"],
         FileApp::Image => &[
-            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".ico",
+            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".webp",
         ],
         FileApp::Files => &[],
         FileApp::Media => &[
-            ".mp4", ".mp3", ".m4a", ".aac", ".wav", ".wmv", ".wma", ".flac",
+            ".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".3gp", ".mp3", ".m4a", ".aac", ".wav",
+            ".wmv", ".wma", ".flac",
         ],
     }
 }

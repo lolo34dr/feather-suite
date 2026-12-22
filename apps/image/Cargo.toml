@@ -6,4 +6,5 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 feather-native.workspace = true
+image-webp = "0.2"
 windows = { workspace = true, features = ["Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Storage_FileSystem"] }

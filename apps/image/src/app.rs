@@ -97,6 +97,87 @@ fn png_icon(path: &Path, index: u32, length: u64) -> io::Result<Option<(Vec<u8>,
     Ok(Some((bytes, frames)))
 }
 
+fn decode_webp(
+    reader: std::io::BufReader<fs::File>,
+    path: PathBuf,
+    index: u32,
+    rotation: u32,
+) -> Result<Picture, String> {
+    let bad_image = |error| {
+        format!(
+            "Could not decode this WebP image.
+
+{error}"
+        )
+    };
+    let mut decoder = image_webp::WebPDecoder::new(reader).map_err(bad_image)?;
+    decoder.set_memory_limit(PIXEL_BYTES);
+    let (width, height) = decoder.dimensions();
+    let pixel_count = checked_pixels(width, height)?;
+    let stride = if decoder.has_alpha() { 4 } else { 3 };
+    let mut source = vec![0; pixel_count * stride];
+    // Browsing is intentionally bounded. Accessing a later WebP frame requires composing
+    // earlier frames, while the decoder keeps only the current canvas.
+    let frames = decoder.num_frames().clamp(1, 256);
+    if index >= frames {
+        return Err("The requested WebP frame does not exist.".into());
+    }
+    if decoder.is_animated() {
+        for _ in 0..=index {
+            decoder.read_frame(&mut source).map_err(bad_image)?;
+        }
+    } else {
+        decoder.read_image(&mut source).map_err(bad_image)?;
+    }
+    let (width, height) = (width as usize, height as usize);
+    let (dest_width, dest_height) = if rotation.is_multiple_of(2) {
+        (width, height)
+    } else {
+        (height, width)
+    };
+    let mut pixels = vec![0; pixel_count * 4];
+    for (offset, rgb) in source.chunks_exact(stride).enumerate() {
+        let (x, y) = (offset % width, offset / width);
+        let (x, y) = match rotation {
+            1 => (height - 1 - y, x),
+            2 => (width - 1 - x, height - 1 - y),
+            3 => (y, width - 1 - x),
+            _ => (x, y),
+        };
+        let position = (y * dest_width + x) * 4;
+        let alpha = u16::from(*rgb.get(3).unwrap_or(&255));
+        let white =
+            |channel: u8| ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        pixels[position..position + 4].copy_from_slice(&[
+            white(rgb[2]),
+            white(rgb[1]),
+            white(rgb[0]),
+            255,
+        ]);
+    }
+    Ok(Picture {
+        path,
+        width: dest_width as i32,
+        height: dest_height as i32,
+        pixels,
+        format: "WebP",
+        index,
+        frames,
+        rotation,
+    })
+}
+
+fn checked_pixels(width: u32, height: u32) -> Result<usize, String> {
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 || count > PIXEL_BYTES as u64 / 4 || width > 32768 || height > 32768 {
+        return Err(
+            "The image exceeds the viewer's 96 MiB decoded pixel limit or 32,768-pixel side limit."
+                .into(),
+        );
+    }
+    Ok(count as usize)
+}
+
 fn open(path: PathBuf) -> Result<Picture, String> {
     decode(path, 0, 0)
 }
@@ -106,6 +187,19 @@ fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
     let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > SOURCE_BYTES {
         return Err("Choose a regular image file no larger than 128 MiB.".into());
+    }
+
+    if metadata.len() >= 12 {
+        let mut reader =
+            std::io::BufReader::new(fs::File::open(&path).map_err(|error| error.to_string())?);
+        let mut header = [0; 12];
+        reader
+            .read_exact(&mut header)
+            .map_err(|error| error.to_string())?;
+        if &header[..4] == b"RIFF" && &header[8..] == b"WEBP" {
+            reader.rewind().map_err(|error| error.to_string())?;
+            return decode_webp(reader, path, index, rotation);
+        }
     }
 
     let embedded = png_icon(&path, index, metadata.len()).map_err(|error| error.to_string())?;
@@ -179,12 +273,7 @@ fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
         source
             .GetSize(&mut width, &mut height)
             .map_err(decode_error)?;
-        let size = u64::from(width)
-            .saturating_mul(u64::from(height))
-            .saturating_mul(4);
-        if size == 0 || size > PIXEL_BYTES as u64 || width > 32768 || height > 32768 {
-            return Err("The image exceeds the viewer's 96 MiB decoded pixel limit or 32,768-pixel side limit.".into());
-        }
+        let size = checked_pixels(width, height)? * 4;
         let converter = factory.CreateFormatConverter().map_err(decode_error)?;
         converter
             .Initialize(
@@ -196,7 +285,7 @@ fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
                 WICBitmapPaletteTypeCustom,
             )
             .map_err(decode_error)?;
-        let mut pixels = vec![0; size as usize];
+        let mut pixels = vec![0; size];
         converter
             .CopyPixels(null(), width * 4, &mut pixels)
             .map_err(decode_error)?;
@@ -649,6 +738,8 @@ mod tests {
         for (filename, frame_count) in [
             ("picture.png", 1),
             ("picture.ico", 1),
+            ("picture.webp", 1),
+            ("animated.webp", 2),
             ("pages.gif", 2),
             ("pages.tiff", 2),
         ] {
@@ -666,12 +757,12 @@ mod tests {
             );
         }
         for filename in [
-            "picture.webp",
             "picture.avif",
             "picture.heic",
             "picture.jxl",
             "picture.tga",
             "picture.dds",
+            "picture-bc1.dds",
             "picture.svg",
         ] {
             match open(root.join(filename)) {

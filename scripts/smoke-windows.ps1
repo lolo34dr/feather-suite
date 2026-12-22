@@ -35,8 +35,8 @@ public static class FeatherWindow {
     public static int OpenRegistered(string path, string className, string verb) {
         ShellRequest request = new ShellRequest {
             size = Marshal.SizeOf(typeof(ShellRequest)),
-            mask = 0x40 | 0x100 | 0x400 | (className == null ? 0 : 1),
-            file = path, verb = verb, show = 1, className = className
+            mask = 0x40 | 0x100 | 0x400 | (String.IsNullOrEmpty(className) ? 0 : 1),
+            file = path, verb = verb, show = 1, className = String.IsNullOrEmpty(className) ? null : className
         };
         if (!ShellExecuteEx(ref request))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
@@ -47,6 +47,20 @@ public static class FeatherWindow {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [StructLayout(LayoutKind.Sequential)] private struct Contrast {
+        public uint Size, Flags;
+        public IntPtr Scheme;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool SystemParametersInfo(uint action, uint size, ref Contrast data, uint flags);
+    public static uint ContrastFlags() {
+        Contrast current = new Contrast { Size = (uint)Marshal.SizeOf(typeof(Contrast)) };
+        return SystemParametersInfo(0x42, current.Size, ref current, 0) ? current.Flags : uint.MaxValue;
+    }
+    public static bool SetContrast(uint flags) {
+        Contrast current = new Contrast { Size = (uint)Marshal.SizeOf(typeof(Contrast)), Flags = flags };
+        return SystemParametersInfo(0x43, current.Size, ref current, 2);
+    }
     private delegate bool EnumProc(IntPtr window, IntPtr param);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr param);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
@@ -172,9 +186,23 @@ if ($AppearanceOnly) {
     $theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
     if (-not (Test-Path $theme)) { New-Item -Path $theme -Force | Out-Null }
     $original = (Get-Item -LiteralPath $theme).GetValue('AppsUseLightTheme', $null)
+    $contrast = [FeatherWindow]::ContrastFlags()
+    $changedContrast = $false
     try {
-        foreach ($mode in @('Light', 'Dark')) {
-            Set-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme -Type DWord -Value ([int]($mode -eq 'Light'))
+        foreach ($mode in @('Light', 'Dark', 'HighContrast')) {
+            if ($mode -eq 'HighContrast') {
+                if ($contrast -eq [uint32]::MaxValue -or -not [FeatherWindow]::SetContrast($contrast -bor 1)) {
+                    Write-Host 'The current Windows session could not activate high contrast.'
+                    continue
+                }
+                $changedContrast = $true
+                if (([FeatherWindow]::ContrastFlags() -band 1) -eq 0) {
+                    Write-Host 'The current Windows session did not enter high contrast.'
+                    continue
+                }
+            } else {
+                Set-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme -Type DWord -Value ([int]($mode -eq 'Light'))
+            }
             foreach ($exe in @('feather-text.exe', 'feather-image.exe', 'feather-files.exe', 'feather-media.exe', 'Feather-Setup.exe')) {
                 Invoke-Smoke (Join-Path $package $exe) -Check {
                     param($window)
@@ -199,6 +227,7 @@ if ($AppearanceOnly) {
             }
         }
     } finally {
+        if ($changedContrast) { [void][FeatherWindow]::SetContrast($contrast) }
         if ($null -eq $original) { Remove-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme }
         else { Set-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme -Type DWord -Value $original }
     }
@@ -282,13 +311,13 @@ if ($SetupOnly) {
             $folderCommand = ('"' + (Join-Path $install 'feather-files.exe') + '"')
             foreach ($location in @(@('Directory', '%1'), @('Directory\Background', '%V'))) {
                 $class, $argument = $location
-                if ((Registered-Value "Software\Classes\$class\shell\Feather.OpenFolder\command" '') -cne "$folderCommand `"$argument`"") {
+                if ((Registered-Value "Software\Classes\$class\shell\Feather.OpenFolder\command" '') -cne "$folderCommand `"$argument\.`"") {
                     throw "Incorrect folder context menu registration for $class."
                 }
             }
             $folderPath = Join-Path $isolated 'café folder'
             New-Item -ItemType Directory -Path $folderPath | Out-Null
-            Invoke-Smoke 'feather-files.exe' $folderPath -ShellVerb 'Feather.OpenFolder' -Check {
+            Invoke-Smoke 'feather-files.exe' $folderPath -ShellClass 'Directory' -ShellVerb 'Feather.OpenFolder' -Check {
                 param($opened)
                 Wait-For 'registered folder shell verb' {
                     [FeatherWindow]::Text([FeatherWindow]::GetDlgItem($opened, 101)) -ceq $folderPath
@@ -400,10 +429,14 @@ try {
 
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = @(Get-CimInstance Win32_Processor)[0]
+    $revision = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    Write-Host "Runner token has administrator rights: $admin"
     $machineReport = @(
         '### First launch and idle private memory'
         ''
-        "$($os.Caption), build $($os.BuildNumber); $($cpu.Name); $($os.TotalVisibleMemorySize) KiB visible RAM."
+        "$($os.Caption), version $($os.Version), build $($os.BuildNumber).$revision; $($cpu.Name); $($os.TotalVisibleMemorySize) KiB visible RAM."
         ''
         'One fresh process per app with no launch argument. Time from Start-Process to visible window, sampled at 10 ms intervals. OS file cache was uncontrolled. Private bytes sampled after two seconds.'
         ''

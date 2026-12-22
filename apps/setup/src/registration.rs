@@ -44,7 +44,11 @@ fn entries(app: FileApp, folder: &Path) -> Vec<Entry> {
             add(path.clone(), "MUIVerb", "Open in Feather Files".as_ref());
             add(path.clone(), "Icon", exe.as_os_str());
             add(path.clone(), "NeverDefault", "".as_ref());
-            add(format!(r"{path}\command"), "", &command(argument));
+            add(
+                format!(r"{path}\command"),
+                "",
+                &command(&format!(r"{argument}\.")),
+            );
         }
         return list;
     }

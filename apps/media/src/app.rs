@@ -556,6 +556,11 @@ impl Player {
                     self.ready.set(true);
                     self.play.get().enable(true);
                     self.seek.get().enable(duration > 0);
+                    if duration > 0 {
+                        let step = (5 * TICKS_PER_SECOND * SEEK_STEPS / duration).clamp(1, SEEK_STEPS / 10);
+                        self.seek.get().send(TBM_SETLINESIZE, 0, step as isize);
+                        self.seek.get().send(TBM_SETPAGESIZE, 0, (SEEK_STEPS / 10) as isize);
+                    }
                     self.set_volume(window);
                     if !self.ready.get() { continue; }
                     // SAFETY: Playback and position updates are queued on this player's apartment.
@@ -587,7 +592,7 @@ impl Player {
                     self.set_playing(window, false);
                     self.update_position();
                 }
-                Event::Error(error) => self.error(window, &format!("Windows could not play this file. It may be damaged, use an unsupported codec, or require Windows media components.\n\n{error}")),
+                Event::Error(error) => self.error(window, &format!("Windows could not play this file. It may be damaged, protected, use an unsupported codec, or require Windows media components.\n\n{error}")),
             }
         }
     }
@@ -719,6 +724,10 @@ unsafe extern "system" fn video_proc(
 }
 
 impl App for Player {
+    fn min_size(&self) -> (i32, i32) {
+        (575, 340)
+    }
+
     fn message(&self, window: Window, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_CREATE => {

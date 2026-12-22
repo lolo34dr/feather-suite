@@ -133,6 +133,8 @@ impl Window {
                 | WM_SETREDRAW
                 | TBM_SETPOS
                 | TBM_GETPOS
+                | TBM_SETLINESIZE
+                | TBM_SETPAGESIZE
                 | TBM_SETRANGEMAX
                 | TBM_SETRANGEMIN
                 | EM_GETMODIFY
@@ -341,6 +343,10 @@ pub fn menus(window: Window, groups: &[(&str, &[(u16, &str)])]) {
 }
 
 pub trait App {
+    fn min_size(&self) -> (i32, i32) {
+        (440, 280)
+    }
+
     fn message(&self, window: Window, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT>;
 
     fn key(&self, _window: Window, _key: u16) -> bool {
@@ -358,7 +364,10 @@ pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
         crate::appearance::refresh_theme(Window::default());
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES
+                | ICC_BAR_CLASSES
+                | ICC_STANDARD_CLASSES
+                | ICC_PROGRESS_CLASS,
         };
         InitCommonControlsEx(&controls);
         let instance = GetModuleHandleW(null());
@@ -448,8 +457,10 @@ unsafe extern "system" fn procedure<A: App>(
         if msg == WM_GETMINMAXINFO {
             let limits = &mut *(l as *mut MINMAXINFO);
             let scale = Window(hwnd as isize);
-            limits.ptMinTrackSize.x = scale.scale(440);
-            limits.ptMinTrackSize.y = scale.scale(280);
+            let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const A;
+            let (width, height) = app.as_ref().map_or_else(|| (440, 280), App::min_size);
+            limits.ptMinTrackSize.x = scale.scale(width);
+            limits.ptMinTrackSize.y = scale.scale(height);
             return 0;
         }
         if msg == WM_NCCREATE {
