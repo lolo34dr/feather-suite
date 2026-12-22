@@ -1,10 +1,10 @@
-name: Prepare portable release
+name: Prepare Feather release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag, for example v0.1.0
+        description: Existing version tag, for example v0.0.1
         required: true
         type: string
 
@@ -25,14 +25,14 @@ jobs:
           FEATHER_TAG: ${{ inputs.tag }}
         run: |
           if ($env:FEATHER_TAG -cnotmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$') {
-              throw "Use an existing version tag such as v0.1.0."
+              throw "Use an existing version tag such as v0.0.1."
           }
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ inputs.tag }}
       - name: Install stable Rust
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup toolchain install stable --profile minimal --component clippy --target x86_64-pc-windows-msvc
           rustup default stable
       - name: Validate package versions
         env:
@@ -55,10 +55,14 @@ jobs:
               catch { Write-Host "Could not start ${service}: $_" }
           }
       - run: ./scripts/smoke-windows.ps1 -AllowMissingAudioOutput
+      - run: ./scripts/build-windows-setup.ps1
+      - run: ./scripts/smoke-windows.ps1 -AllowMissingAudioOutput -SetupOnly
       - uses: actions/upload-artifact@v4
         with:
-          name: feather-portable-release
-          path: dist/*.zip
+          name: feather-release-assets
+          path: |
+            dist/*.exe
+            dist/*.zip
           compression-level: 0
           if-no-files-found: error
 
@@ -70,14 +74,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: feather-portable-release
+          name: feather-release-assets
           path: dist
       - name: Create a draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           FEATHER_TAG: ${{ inputs.tag }}
         run: |
-          $assets = @(Get-ChildItem -LiteralPath dist -Filter '*.zip' | ForEach-Object FullName)
-          if ($assets.Count -ne 5) { throw 'Expected five portable ZIPs.' }
-          gh release create $env:FEATHER_TAG @assets --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "Feather $env:FEATHER_TAG" --notes "Portable Windows x64 downloads for Feather Text, Image, Files, and Media."
+          $names = @('Feather-Setup.exe', 'feather-suite-windows-x64.zip')
+          foreach ($app in @('feather-text', 'feather-image', 'feather-files', 'feather-media')) {
+              $names += "$app.exe", "$app-windows-x64.zip"
+          }
+          $assets = @($names | ForEach-Object { (Get-Item -LiteralPath "dist/$_" -ErrorAction Stop).FullName })
+          gh release create $env:FEATHER_TAG @assets --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "Feather $env:FEATHER_TAG" --notes "Feather Text, Image, Files, and Media for Windows x64. Run Feather-Setup.exe to install the apps for your Windows account and add Start menu shortcuts. The four standalone executables and portable ZIPs can also be run directly. Playback uses Windows Media Foundation and requires the Windows Media Feature Pack on Windows N editions."
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,7 +1,8 @@
 param(
     [string]$BuildDirectory = 'target/x86_64-pc-windows-msvc/release',
     [string]$PackageDirectory = 'dist',
-    [switch]$AllowMissingAudioOutput
+    [switch]$AllowMissingAudioOutput,
+    [switch]$SetupOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,6 +124,78 @@ function Check-Error([IntPtr]$Window, [Diagnostics.Process]$Process) {
     }
     if ([FeatherWindow]::Text($dialog) -ne 'Feather') { throw 'Expected a Feather error message.' }
     Command $dialog 1
+}
+
+if ($SetupOnly) {
+    $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
+    $programs = [Environment]::GetFolderPath('Programs')
+    $local = [Environment]::GetFolderPath('LocalApplicationData')
+    $install = Join-Path $local 'Programs/Feather'
+    $menu = Join-Path $programs 'Feather'
+    if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $menu)) {
+        throw 'Setup smoke tests require a Windows account without an existing Feather installation.'
+    }
+
+    $isolated = Join-Path ([IO.Path]::GetTempPath()) "Feather setup $([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $isolated | Out-Null
+    try {
+        $exe = Join-Path $isolated 'Feather-Setup.exe'
+        Copy-Item -LiteralPath "$package/Feather-Setup.exe" -Destination $exe
+        Invoke-Smoke $exe -Check {
+            param($window, $process)
+            $status = [FeatherWindow]::GetDlgItem($window, 13)
+            Command $window 10
+            Wait-For 'Setup to install all four apps' {
+                $message = [FeatherWindow]::Text($status)
+                if ($message -like 'Setup could not*') { throw $message }
+                $message -like 'Installed the selected apps*'
+            } | Out-Null
+
+            $wsh = New-Object -ComObject WScript.Shell
+            foreach ($app in @('Text', 'Image', 'Files', 'Media')) {
+                $filename = "feather-$($app.ToLowerInvariant()).exe"
+                $installed = Join-Path $install $filename
+                $expected = (Get-FileHash -LiteralPath "$package/$filename").Hash
+                if ((Get-FileHash -LiteralPath $installed).Hash -ne $expected) {
+                    throw "Installer payload differs for $filename."
+                }
+                $shortcut = $wsh.CreateShortcut((Join-Path $menu "Feather $app.lnk"))
+                if ($shortcut.TargetPath -ne $installed) { throw "Shortcut target differs for Feather $app." }
+            }
+
+            # Reject removal of an installation directory with a user-created file.
+            $extra = Join-Path $install 'keep my file.txt'
+            [IO.File]::WriteAllText($extra, 'keep')
+            Command $window 11
+            $confirm = Wait-For 'uninstall confirmation' {
+                $handle = [FeatherWindow]::Find($process.Id, '#32770')
+                if ($handle -ne [IntPtr]::Zero) { $handle }
+            }
+            Command $confirm 6
+            Wait-For 'the unmanaged-file rejection' {
+                $handle = [FeatherWindow]::Find($process.Id, '#32770')
+                if ($handle -ne [IntPtr]::Zero -and [FeatherWindow]::Text($handle) -eq 'Feather') { $handle }
+            } | Out-Null
+            Check-Error $window $process
+            if ((Get-Content -LiteralPath $extra -Raw) -ne 'keep') { throw 'Setup changed an unrelated file.' }
+            Remove-Item -LiteralPath $extra
+
+            Command $window 11
+            $confirm = Wait-For 'uninstall confirmation' {
+                $handle = [FeatherWindow]::Find($process.Id, '#32770')
+                if ($handle -ne [IntPtr]::Zero -and [FeatherWindow]::Text($handle) -eq 'Feather Setup') { $handle }
+            }
+            Command $confirm 6
+            Wait-For 'Setup to remove only its apps and shortcuts' {
+                [FeatherWindow]::Text($status) -like 'The Feather installation and its Start menu shortcuts were removed.*' -and
+                    -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $menu)
+            } | Out-Null
+        }
+        'Offline Setup installed all four exact executables, created the expected Start menu shortcuts, preserved an unrelated file, and uninstalled its files.'
+    } finally {
+        Remove-Item -LiteralPath $isolated -Recurse -Force
+    }
+    return
 }
 
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path

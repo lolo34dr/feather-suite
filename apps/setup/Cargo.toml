@@ -1,0 +1,17 @@
+[package]
+name = "feather-setup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+offline = []
+
+[[bin]]
+name = "feather-setup"
+path = "src/main.rs"
+required-features = ["offline"]
+
+[target.'cfg(windows)'.dependencies]
+feather-native.workspace = true
+windows = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }

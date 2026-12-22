@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "feather-files"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "feather-native",
  "windows",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "feather-image"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "feather-native",
  "windows",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "feather-media"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "feather-native",
  "windows",
@@ -30,14 +30,22 @@ dependencies = [
 
 [[package]]
 name = "feather-native"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
+name = "feather-setup"
+version = "0.0.1"
+dependencies = [
+ "feather-native",
+ "windows",
+]
+
+[[package]]
 name = "feather-text"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "feather-native",
 ]

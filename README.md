@@ -19,11 +19,11 @@ I wanted a few small Windows apps I could open on a slower PC to edit a note, lo
 
 ## Quick start
 
-1. Choose an individual app ZIP or the complete bundle from [GitHub Releases](https://github.com/lolo34dr/feather-suite/releases).
-2. Extract the ZIP to a folder you can write to.
-3. Double-click the executable. You can also pass a file or folder path on the command line.
+1. Download **Feather-Setup.exe**, an individual app ZIP, or the complete portable bundle from [GitHub Releases](https://github.com/lolo34dr/feather-suite/releases).
+2. For installation, run **Feather-Setup.exe**. All four apps are selected by default. Setup installs the selected apps for your Windows account and adds a **Feather** folder to the Start menu. An existing Setup-managed installation is updated to match your selection.
+3. For portable use, extract the ZIP and open the executable, or run the standalone executable directly. The apps also accept a file or folder path on the command line.
 
-The first release is pending. Until the downloads appear on GitHub Releases, use a Windows build artifact if available or [build from source](#build-from-source).
+To remove an installation, open **Feather-Setup.exe** again and choose **Uninstall**. Setup removes the apps and shortcuts it manages and stops if it encounters unrelated files in those folders.
 
 | App | What it does | Portable ZIP |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ cargo build --workspace --release --locked
 .\scripts\package-windows.ps1
 ```
 
-Replace `feather-text.exe` with `feather-image.exe`, `feather-files.exe`, or `feather-media.exe` to run a different app. Build a single app with `cargo build -p feather-text --release --locked`. The packaging script writes the five ZIPs to `dist`.
+Replace `feather-text.exe` with `feather-image.exe`, `feather-files.exe`, or `feather-media.exe` to run a different app. Build a single app with `cargo build -p feather-text --release --locked`. The packaging script writes the five ZIPs to `dist`. Run `.\scripts\build-windows-setup.ps1` after the release build to copy the standalone executables and build the offline installer. The installer embeds the four Windows x64 executables directly.
 
 ### Verify a build
 
@@ -71,7 +71,7 @@ Run the smoke script after packaging, in an interactive Windows session. It chec
 
 The [Windows build workflow](https://github.com/lolo34dr/feather-suite/actions/workflows/windows.yml) packages build artifacts and reports executable and ZIP sizes. It compares default release binaries against size optimization, LTO, and symbol stripping on the same runner. The GUI checks record first launch time and idle private memory on the runner. Filesystem caches are uncontrolled.
 
-To prepare a release, run **Prepare portable release** with a version tag that already exists and matches the Cargo package versions. The workflow checks the tagged build and creates a draft GitHub Release. Publish the draft from GitHub after reviewing it.
+To prepare a release, run **Prepare Feather release** with a version tag that already exists and matches the Cargo package versions. The workflow checks the tagged build and creates a draft GitHub Release. Publish the draft from GitHub after reviewing it.
 
 ## Contributors
 

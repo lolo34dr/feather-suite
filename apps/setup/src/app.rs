@@ -1,0 +1,142 @@
+use crate::install::{self, COMPONENTS};
+use feather_native::*;
+use std::cell::{Cell, RefCell};
+
+const INSTALL: u16 = 10;
+const UNINSTALL: u16 = 11;
+const CLOSE: u16 = 12;
+const STATUS: u16 = 13;
+
+type SetupJob = Job<Result<String, String>>;
+
+#[derive(Default)]
+struct Setup {
+    heading: Cell<Window>,
+    checks: [Cell<Window>; 4],
+    install: Cell<Window>,
+    uninstall: Cell<Window>,
+    close: Cell<Window>,
+    status: Cell<Window>,
+    job: RefCell<Option<SetupJob>>,
+}
+
+impl Setup {
+    fn busy(&self, busy: bool) {
+        for check in &self.checks {
+            check.get().enable(!busy);
+        }
+        self.install.get().enable(!busy);
+        self.uninstall.get().enable(!busy);
+        self.close.get().enable(!busy);
+    }
+
+    fn begin(&self, window: Window, selected: Option<[bool; 4]>) {
+        if self.job.borrow().is_some() {
+            return;
+        }
+        match Job::start(window, move || install::apply(selected)) {
+            Ok(job) => {
+                *self.job.borrow_mut() = Some(job);
+                self.status.get().set_text("Working...");
+                self.busy(true);
+            }
+            Err(error) => window.error(&error.to_string()),
+        }
+    }
+
+    fn layout(&self, window: Window) {
+        let scale = |value| window.scale(value);
+        let rect = window.client();
+        let margin = scale(16);
+        let width = rect.right - 2 * margin;
+        self.heading.get().place(margin, margin, width, scale(38));
+        for (index, check) in self.checks.iter().enumerate() {
+            check
+                .get()
+                .place(margin, scale(56 + 26 * index as i32), width, scale(24));
+        }
+        let buttons = rect.bottom - margin - scale(28);
+        self.status
+            .get()
+            .place(margin, scale(166), width, buttons - scale(174));
+        self.install
+            .get()
+            .place(margin, buttons, scale(100), scale(28));
+        self.uninstall
+            .get()
+            .place(margin + scale(108), buttons, scale(100), scale(28));
+        self.close.get().place(
+            rect.right - margin - scale(90),
+            buttons,
+            scale(90),
+            scale(28),
+        );
+    }
+}
+
+impl App for Setup {
+    fn message(&self, window: Window, msg: u32, w: WPARAM, _: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_CREATE => {
+                self.heading.set(window.child("STATIC", "Choose the Feather apps to install for this Windows account.", 0, 0, 0));
+                for (index, (check, app)) in self.checks.iter().zip(&COMPONENTS).enumerate() {
+                    let child = window.child("BUTTON", app.name, 20 + index as u16,
+                        WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0);
+                    // SAFETY: This synchronous button message takes only scalar arguments.
+                    unsafe { SendMessageW(child.raw(), BM_SETCHECK, BST_CHECKED as usize, 0) };
+                    check.set(child);
+                }
+                self.install.set(window.child("BUTTON", "Install", INSTALL, WS_TABSTOP, 0));
+                self.uninstall.set(window.child("BUTTON", "Uninstall...", UNINSTALL, WS_TABSTOP, 0));
+                self.close.set(window.child("BUTTON", "Close", CLOSE, WS_TABSTOP, 0));
+                self.status.set(window.child("STATIC", "Setup adds the selected apps to your Start menu.", STATUS, 0, 0));
+                self.layout(window);
+            }
+            WM_SIZE => self.layout(window),
+            WM_COMMAND if high(w) == 0 => match low(w) {
+                INSTALL if self.job.borrow().is_none() => {
+                    let selected = std::array::from_fn(|index| {
+                        // SAFETY: BM_GETCHECK takes no pointer arguments on this child button.
+                        unsafe { SendMessageW(self.checks[index].get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+                    });
+                    if selected.contains(&true) { self.begin(window, Some(selected)); }
+                    else { window.error("Select at least one Feather app to install."); }
+                }
+                UNINSTALL if self.job.borrow().is_none() => {
+                    if window.message("Remove the Feather apps installed by this setup and their Start menu shortcuts?",
+                        "Feather Setup", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES {
+                        self.begin(window, None);
+                    }
+                }
+                CLOSE => window.close(),
+                _ => {}
+            },
+            WM_WORK => {
+                let result = self.job.borrow().as_ref().and_then(Job::poll);
+                if let Some(result) = result {
+                    self.job.borrow_mut().take();
+                    self.busy(false);
+                    match result.map_err(|error| error.to_string()).and_then(|result| result) {
+                        Ok(message) => self.status.get().set_text(message),
+                        Err(error) => {
+                            self.status.get().set_text("Setup could not complete the operation.");
+                            window.error(&error);
+                        }
+                    }
+                }
+            }
+            WM_CLOSE if self.job.borrow().is_some() => {}
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+pub fn run() {
+    feather_native::run(
+        concat!("Feather Setup v", env!("CARGO_PKG_VERSION")),
+        550,
+        365,
+        Setup::default(),
+    );
+}
