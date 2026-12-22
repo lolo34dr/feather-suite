@@ -398,8 +398,16 @@ unsafe extern "system" fn procedure<A: App>(
     l: LPARAM,
 ) -> LRESULT {
     // SAFETY: WM_NCCREATE supplies a live CREATESTRUCTW. GWLP_USERDATA holds App for the
-    // synchronous window lifetime. Other messages may arrive before WM_NCCREATE.
+    // synchronous window lifetime. WM_GETMINMAXINFO supplies writable MINMAXINFO
+    // storage and can arrive before WM_NCCREATE.
     unsafe {
+        if msg == WM_GETMINMAXINFO {
+            let limits = &mut *(l as *mut MINMAXINFO);
+            let scale = Window(hwnd as isize);
+            limits.ptMinTrackSize.x = scale.scale(440);
+            limits.ptMinTrackSize.y = scale.scale(280);
+            return 0;
+        }
         if msg == WM_NCCREATE {
             let create = &*(l as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);

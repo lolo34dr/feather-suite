@@ -89,7 +89,13 @@ impl IMFPMediaPlayerCallback_Impl for Callback_Impl {
         let result = unsafe {
             let Some(header) = event.as_ref() else { return };
             if let Err(error) = header.hrEvent.ok() {
-                Event::Error(error.to_string())
+                if error.code() == MF_E_CANNOT_CREATE_SINK {
+                    Event::Error(format!("Windows could not create an audio or video output. Check that you have an active playback device and that Windows Audio is running.
+
+{error}"))
+                } else {
+                    Event::Error(error.to_string())
+                }
             } else {
                 match header.eEventType {
                     MFP_EVENT_TYPE_MEDIAITEM_CREATED => {

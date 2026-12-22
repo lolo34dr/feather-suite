@@ -44,5 +44,11 @@ jobs:
           cargo build --workspace --release --locked --target-dir target/size
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/compare-windows-size.ps1
+      - name: Start Windows audio services
+        run: |
+          foreach ($service in @('AudioEndpointBuilder', 'Audiosrv')) {
+              try { Start-Service -Name $service -ErrorAction Stop }
+              catch { Write-Host "Could not start ${service}: $_" }
+          }
       - name: Smoke test local and packaged executables
-        run: ./scripts/smoke-windows.ps1
+        run: ./scripts/smoke-windows.ps1 -AllowMissingAudioOutput

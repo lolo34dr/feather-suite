@@ -548,7 +548,16 @@ impl Browser {
                             .get(item.iItem as usize)
                             .map(|row| match item.iSubItem {
                                 0 => wide(&row.name),
-                                1 => wide(if row.folder { "Folder" } else { "File" }),
+                                1 if row.folder => wide("Folder"),
+                                1 => wide(Path::new(&row.name).extension().map_or_else(
+                                    || "File".to_string(),
+                                    |extension| {
+                                        format!(
+                                            "{} file",
+                                            extension.to_string_lossy().to_uppercase()
+                                        )
+                                    },
+                                )),
                                 2 => wide(
                                     row.size
                                         .map_or_else(String::new, |size| format!("{size} B")),

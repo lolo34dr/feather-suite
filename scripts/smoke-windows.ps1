@@ -1,6 +1,7 @@
 param(
     [string]$BuildDirectory = 'target/x86_64-pc-windows-msvc/release',
-    [string]$PackageDirectory = 'dist'
+    [string]$PackageDirectory = 'dist',
+    [switch]$AllowMissingAudioOutput
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,7 @@ public static class FeatherWindow {
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("winmm.dll")] public static extern uint waveOutGetNumDevs();
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -60,12 +62,12 @@ public static class FeatherWindow {
 }
 '@
 
-function Wait-For([string]$Description, [scriptblock]$Condition) {
+function Wait-For([string]$Description, [scriptblock]$Condition, [int]$Interval = 100) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         $value = & $Condition
         if ($value) { return $value }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds $Interval
     } while ($clock.Elapsed.TotalSeconds -lt 12)
     throw "Timed out waiting for $Description."
 }
@@ -76,15 +78,26 @@ function Command([IntPtr]$Window, [int]$Id) {
     }
 }
 
-function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check) {
-    $process = Start-Process -FilePath $Exe -ArgumentList ('"' + $Path + '"') -PassThru
+function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check, [switch]$Measure) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $start = @{ FilePath = $Exe; PassThru = $true }
+    if ($Path) { $start.ArgumentList = ('"' + $Path + '"') }
+    $process = Start-Process @start
     try {
         $window = Wait-For "$([IO.Path]::GetFileName($Exe)) window" {
             if ($process.HasExited) { throw "The process exited with code $($process.ExitCode)." }
             $handle = [FeatherWindow]::Find($process.Id, 'FeatherMainWindow')
             if ($handle -ne [IntPtr]::Zero) { $handle }
+        } -Interval $(if ($Measure) { 10 } else { 100 })
+        if ($Measure) {
+            $launchMs = [math]::Round($clock.Elapsed.TotalMilliseconds)
+            Start-Sleep -Seconds 2
+            $process.Refresh()
+            if ($process.HasExited) { throw 'The process exited before the idle memory sample.' }
+            "| $([IO.Path]::GetFileName($Exe)) | $launchMs | $($process.PrivateMemorySize64) |"
+        } else {
+            & $Check $window $process
         }
-        & $Check $window $process
         [void][FeatherWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
         if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0) {
             throw "$Exe did not exit cleanly."
@@ -115,7 +128,7 @@ function Check-Error([IntPtr]$Window, [Diagnostics.Process]$Process) {
 $build = (Resolve-Path -LiteralPath $BuildDirectory).Path
 $packages = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) "Feather smoke $([guid]::NewGuid().ToString('N'))"
-$fixtures = Join-Path $root 'Fichiers café'
+$fixtures = Join-Path $root 'café files'
 New-Item -ItemType Directory -Path $fixtures | Out-Null
 try {
     $text = Join-Path $fixtures 'café notes.txt'
@@ -135,10 +148,35 @@ try {
     $mp4 = Join-Path $fixtures 'café clip.mp4'
     Copy-Item -LiteralPath "$PSScriptRoot/../tests/fixtures/tone.mp3" -Destination $mp3
     Copy-Item -LiteralPath "$PSScriptRoot/../tests/fixtures/clip.mp4" -Destination $mp4
+    $silent = Join-Path $fixtures 'café silent clip.mp4'
+    Copy-Item -LiteralPath "$PSScriptRoot/../tests/fixtures/silent-clip.mp4" -Destination $silent
+    $hasAudioOutput = [FeatherWindow]::waveOutGetNumDevs() -gt 0
+    Write-Host "Windows playback device available: $hasAudioOutput"
+
 
     $single = Join-Path $root 'Portable apps'
     foreach ($app in @('feather-text', 'feather-image', 'feather-files', 'feather-media')) {
         Expand-Archive -LiteralPath "$packages/$app-windows-x64.zip" -DestinationPath $single
+    }
+
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cpu = @(Get-CimInstance Win32_Processor)[0]
+    $machineReport = @(
+        '### First launch and idle private memory'
+        ''
+        "$($os.Caption), build $($os.BuildNumber); $($cpu.Name); $($os.TotalVisibleMemorySize) KiB visible RAM."
+        ''
+        'One fresh process per app with no launch argument. Time from Start-Process to visible window, sampled at 10 ms intervals. OS file cache was uncontrolled. Private bytes sampled after two seconds.'
+        ''
+        '| Executable | First launch (ms) | Idle private bytes |'
+        '| --- | ---: | ---: |'
+    )
+    foreach ($app in @('feather-text', 'feather-image', 'feather-files', 'feather-media')) {
+        $machineReport += Invoke-Smoke "$build/$app.exe" -Measure
+    }
+    $machineReport | Write-Output
+    if ($env:GITHUB_STEP_SUMMARY) {
+        $machineReport | Out-File -LiteralPath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
     }
 
     foreach ($directory in @($build, $single)) {
@@ -176,40 +214,56 @@ try {
             param($window)
             $address = [FeatherWindow]::GetDlgItem($window, 101)
             $list = [FeatherWindow]::GetDlgItem($window, 103)
+            $fileCount = @(Get-ChildItem -LiteralPath $fixtures).Count
             Wait-For 'virtual file list' {
                 [FeatherWindow]::Text($address) -ceq $fixtures -and
-                    [FeatherWindow]::Value($list, 0x1004) -ge 7
+                    [FeatherWindow]::Value($list, 0x1004) -eq $fileCount
             } | Out-Null
             Command $window 6
             $name = [FeatherWindow]::GetDlgItem($window, 102)
             Wait-For 'new folder name field' { [FeatherWindow]::Text($name) -ceq 'New folder' } | Out-Null
-            [FeatherWindow]::SetText($name, 'Dossier créé')
+            [FeatherWindow]::SetText($name, 'café folder')
             Command $window 13
             Wait-For 'created folder and refreshed list' {
-                (Test-Path -LiteralPath "$fixtures/Dossier créé" -PathType Container) -and
-                    [FeatherWindow]::Value($list, 0x1004) -ge 8
+                (Test-Path -LiteralPath "$fixtures/café folder" -PathType Container) -and
+                    [FeatherWindow]::Value($list, 0x1004) -eq ($fileCount + 1)
             } | Out-Null
         }
-        Remove-Item -LiteralPath "$fixtures/Dossier créé"
+        Remove-Item -LiteralPath "$fixtures/café folder"
         Invoke-Smoke "$directory/feather-files.exe" "$fixtures/missing folder" ${function:Check-Error}
 
-        foreach ($media in @($mp3, $mp4)) {
+        foreach ($media in @($silent, $mp3, $mp4)) {
             Invoke-Smoke "$directory/feather-media.exe" $media {
-                param($window)
+                param($window, $process)
                 $play = [FeatherWindow]::GetDlgItem($window, 2)
                 $status = [FeatherWindow]::GetDlgItem($window, 12)
-                Wait-For 'media clock to advance during playback' {
-                    [FeatherWindow]::Text($window) -ceq "$([IO.Path]::GetFileName($media)) - Feather Media" -and
+                $playback = Wait-For 'media clock to advance during playback' {
+                    $dialog = [FeatherWindow]::Find($process.Id, '#32770')
+                    if ($dialog -ne [IntPtr]::Zero) {
+                        $message = [FeatherWindow]::Text([FeatherWindow]::GetDlgItem($dialog, 0xFFFF))
+                        if ($AllowMissingAudioOutput -and -not $hasAudioOutput -and $media -ne $silent -and
+                            $message -match '0xC00D36FA') {
+                            Command $dialog 1
+                            return 'Missing audio output'
+                        }
+                        throw "Playback failed for $media. $message"
+                    }
+                    if ([FeatherWindow]::Text($window) -ceq "$([IO.Path]::GetFileName($media)) - Feather Media" -and
                         [FeatherWindow]::Text($play) -ceq 'Pause' -and
-                        [FeatherWindow]::Text($status) -match '^0:0[1-4] / 0:0[45]$'
-                } | Out-Null
+                        [FeatherWindow]::Text($status) -match '^0:0[1-4] / 0:0[45]$') { return 'Playing' }
+                }
+                if ($playback -eq 'Missing audio output') {
+                    Write-Host "Checked the missing playback device error for $([IO.Path]::GetFileName($media)). Audio playback remains unverified."
+                    return
+                }
+                Write-Host "Verified playback for $([IO.Path]::GetFileName($media))."
                 Command $window 2
                 Wait-For 'media pause' { [FeatherWindow]::Text($play) -ceq 'Play' } | Out-Null
             }
         }
         Invoke-Smoke "$directory/feather-media.exe" $text ${function:Check-Error}
     }
-    'Windows GUI smoke checks passed on local builds and all four extracted single-app ZIPs.'
+    'Windows GUI smoke checks completed on local builds and all four extracted single-app ZIPs.'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }
