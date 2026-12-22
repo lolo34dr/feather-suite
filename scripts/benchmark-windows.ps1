@@ -88,7 +88,7 @@ try {
     Write-Host "BENCHMARK $($os.Caption) $($os.BuildNumber).$revision $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
     $txt = Join-Path $root 'sample.txt'
     $png = Join-Path $root 'sample.png'
-    $mp4 = (Resolve-Path 'tests/fixtures/silent-clip.mp4').Path
+    $mp4 = (Resolve-Path 'tests/fixtures/benchmark-1080p.mp4').Path
     [IO.File]::WriteAllText($txt, "Feather benchmark sample`r`n" * 100)
     $bitmap = [Drawing.Bitmap]::new(1920,1080)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
