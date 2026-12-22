@@ -1,0 +1,73 @@
+name: Prepare portable release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Validate tag format
+        env:
+          FEATHER_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:FEATHER_TAG -cnotmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$') {
+              throw "Use an existing version tag such as v0.1.0."
+          }
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - name: Validate package versions
+        env:
+          FEATHER_TAG: ${{ inputs.tag }}
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($crate in $metadata.packages) {
+              if ("v$($crate.version)" -cne $env:FEATHER_TAG) {
+                  throw "$($crate.name) does not match the requested tag."
+              }
+          }
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --release --locked
+      - run: ./scripts/package-windows.ps1
+      - run: ./scripts/smoke-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feather-portable-release
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  draft:
+    needs: package
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: feather-portable-release
+          path: dist
+      - name: Create a draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEATHER_TAG: ${{ inputs.tag }}
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath dist -Filter '*.zip' | ForEach-Object FullName)
+          if ($assets.Count -ne 5) { throw 'Expected five portable ZIPs.' }
+          gh release create $env:FEATHER_TAG @assets --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "Feather $env:FEATHER_TAG" --notes "Portable Windows x64 downloads for Feather Text, Image, Files, and Media."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

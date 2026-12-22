@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/native", "apps/text", "apps/image", "apps/files", "apps/media"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+feather-native = { path = "crates/native" }
+windows = "0.58.0"
+windows-sys = "0.59.0"

@@ -1,0 +1,215 @@
+param(
+    [string]$BuildDirectory = 'target/x86_64-pc-windows-msvc/release',
+    [string]$PackageDirectory = 'dist'
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not [Environment]::UserInteractive) {
+    throw 'The GUI smoke test requires an interactive Windows session.'
+}
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FeatherWindow {
+    private delegate bool EnumProc(IntPtr window, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, StringBuilder text, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr w, string text, uint flags, uint timeout, out IntPtr result);
+    public static IntPtr Find(int process, string className) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, ignored) => {
+            int id;
+            GetWindowThreadProcessId(window, out id);
+            if (id != process || !IsWindowVisible(window)) return true;
+            StringBuilder name = new StringBuilder(128);
+            GetClassName(window, name, name.Capacity);
+            if (name.ToString() != className) return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static string Text(IntPtr window) {
+        if (window == IntPtr.Zero) return "";
+        StringBuilder text = new StringBuilder(4096);
+        IntPtr ignored;
+        SendMessageTimeout(window, 0xD, (IntPtr)text.Capacity, text, 2, 800, out ignored);
+        return text.ToString();
+    }
+    public static void SetText(IntPtr window, string text) {
+        IntPtr result;
+        if (SendMessageTimeout(window, 0xC, IntPtr.Zero, text, 2, 800, out result) == IntPtr.Zero || result == IntPtr.Zero)
+            throw new InvalidOperationException("Could not set the control text.");
+    }
+    public static long Value(IntPtr window, uint message) {
+        IntPtr result;
+        SendMessageTimeout(window, message, IntPtr.Zero, IntPtr.Zero, 2, 800, out result);
+        return result.ToInt64();
+    }
+}
+'@
+
+function Wait-For([string]$Description, [scriptblock]$Condition) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $value = & $Condition
+        if ($value) { return $value }
+        Start-Sleep -Milliseconds 100
+    } while ($clock.Elapsed.TotalSeconds -lt 12)
+    throw "Timed out waiting for $Description."
+}
+
+function Command([IntPtr]$Window, [int]$Id) {
+    if (-not [FeatherWindow]::PostMessage($Window, 0x111, [IntPtr]$Id, [IntPtr]::Zero)) {
+        throw "Could not invoke command $Id."
+    }
+}
+
+function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check) {
+    $process = Start-Process -FilePath $Exe -ArgumentList ('"' + $Path + '"') -PassThru
+    try {
+        $window = Wait-For "$([IO.Path]::GetFileName($Exe)) window" {
+            if ($process.HasExited) { throw "The process exited with code $($process.ExitCode)." }
+            $handle = [FeatherWindow]::Find($process.Id, 'FeatherMainWindow')
+            if ($handle -ne [IntPtr]::Zero) { $handle }
+        }
+        & $Check $window $process
+        [void][FeatherWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+        if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0) {
+            throw "$Exe did not exit cleanly."
+        }
+    } catch {
+        $dialog = [FeatherWindow]::Find($process.Id, '#32770')
+        if ($dialog -ne [IntPtr]::Zero) {
+            # The standard message box uses 0xFFFF for its message text control.
+            $detail = [FeatherWindow]::Text([FeatherWindow]::GetDlgItem($dialog, 0xFFFF))
+            if ($detail) { Write-Host "Application message: $detail" }
+        }
+        throw
+    } finally {
+        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+        $process.Dispose()
+    }
+}
+
+function Check-Error([IntPtr]$Window, [Diagnostics.Process]$Process) {
+    $dialog = Wait-For 'a file error dialog' {
+        $handle = [FeatherWindow]::Find($Process.Id, '#32770')
+        if ($handle -ne [IntPtr]::Zero) { $handle }
+    }
+    if ([FeatherWindow]::Text($dialog) -ne 'Feather') { throw 'Expected a Feather error message.' }
+    Command $dialog 1
+}
+
+$build = (Resolve-Path -LiteralPath $BuildDirectory).Path
+$packages = (Resolve-Path -LiteralPath $PackageDirectory).Path
+$root = Join-Path ([IO.Path]::GetTempPath()) "Feather smoke $([guid]::NewGuid().ToString('N'))"
+$fixtures = Join-Path $root 'Fichiers café'
+New-Item -ItemType Directory -Path $fixtures | Out-Null
+try {
+    $text = Join-Path $fixtures 'café notes.txt'
+    $images = @(@('jpg', 'png', 'bmp') | ForEach-Object { Join-Path $fixtures "café photo.$_" })
+    $bitmap = [Drawing.Bitmap]::new(32, 24)
+    try {
+        $bitmap.SetPixel(0, 0, [Drawing.Color]::Blue)
+        $bitmap.Save($images[0], [Drawing.Imaging.ImageFormat]::Jpeg)
+        $bitmap.Save($images[1], [Drawing.Imaging.ImageFormat]::Png)
+        $bitmap.Save($images[2], [Drawing.Imaging.ImageFormat]::Bmp)
+    } finally {
+        $bitmap.Dispose()
+    }
+    $corrupt = Join-Path $fixtures 'bad photo.png'
+    [IO.File]::WriteAllText($corrupt, 'Invalid PNG')
+    $mp3 = Join-Path $fixtures 'café tone.mp3'
+    $mp4 = Join-Path $fixtures 'café clip.mp4'
+    Copy-Item -LiteralPath "$PSScriptRoot/../tests/fixtures/tone.mp3" -Destination $mp3
+    Copy-Item -LiteralPath "$PSScriptRoot/../tests/fixtures/clip.mp4" -Destination $mp4
+
+    $single = Join-Path $root 'Portable apps'
+    foreach ($app in @('feather-text', 'feather-image', 'feather-files', 'feather-media')) {
+        Expand-Archive -LiteralPath "$packages/$app-windows-x64.zip" -DestinationPath $single
+    }
+
+    foreach ($directory in @($build, $single)) {
+        Write-Host "Smoking executables in $directory"
+        [IO.File]::WriteAllText($text, "café`nsecond`n", [Text.UTF8Encoding]::new($true))
+        Invoke-Smoke "$directory/feather-text.exe" $text {
+            param($window)
+            $edit = [FeatherWindow]::GetDlgItem($window, 100)
+            Wait-For 'decoded text and document title' {
+                [FeatherWindow]::Text($edit) -ceq "café`r`nsecond`r`n" -and
+                    [FeatherWindow]::Text($window) -ceq 'café notes.txt - Feather Text'
+            } | Out-Null
+            [FeatherWindow]::SetText($edit, "updated`r`ntext`r`n")
+            Command $window 3
+            Wait-For 'save preserving UTF-8 BOM and LF' {
+                $bytes = [IO.File]::ReadAllBytes($text)
+                $bytes.Length -eq 16 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and
+                    $bytes[2] -eq 0xBF -and [Text.Encoding]::UTF8.GetString($bytes, 3, 13) -ceq "updated`ntext`n" -and
+                    [FeatherWindow]::Text($window) -ceq 'café notes.txt - Feather Text'
+            } | Out-Null
+        }
+        Invoke-Smoke "$directory/feather-text.exe" "$fixtures/missing.txt" ${function:Check-Error}
+
+        foreach ($image in $images) {
+            Invoke-Smoke "$directory/feather-image.exe" $image {
+                param($window)
+                Wait-For 'decoded image title' {
+                    [FeatherWindow]::Text($window) -ceq "$([IO.Path]::GetFileName($image)) - Feather Image"
+                } | Out-Null
+            }
+        }
+        Invoke-Smoke "$directory/feather-image.exe" $corrupt ${function:Check-Error}
+
+        Invoke-Smoke "$directory/feather-files.exe" $fixtures {
+            param($window)
+            $address = [FeatherWindow]::GetDlgItem($window, 101)
+            $list = [FeatherWindow]::GetDlgItem($window, 103)
+            Wait-For 'virtual file list' {
+                [FeatherWindow]::Text($address) -ceq $fixtures -and
+                    [FeatherWindow]::Value($list, 0x1004) -ge 7
+            } | Out-Null
+            Command $window 6
+            $name = [FeatherWindow]::GetDlgItem($window, 102)
+            Wait-For 'new folder name field' { [FeatherWindow]::Text($name) -ceq 'New folder' } | Out-Null
+            [FeatherWindow]::SetText($name, 'Dossier créé')
+            Command $window 13
+            Wait-For 'created folder and refreshed list' {
+                (Test-Path -LiteralPath "$fixtures/Dossier créé" -PathType Container) -and
+                    [FeatherWindow]::Value($list, 0x1004) -ge 8
+            } | Out-Null
+        }
+        Remove-Item -LiteralPath "$fixtures/Dossier créé"
+        Invoke-Smoke "$directory/feather-files.exe" "$fixtures/missing folder" ${function:Check-Error}
+
+        foreach ($media in @($mp3, $mp4)) {
+            Invoke-Smoke "$directory/feather-media.exe" $media {
+                param($window)
+                $play = [FeatherWindow]::GetDlgItem($window, 2)
+                $status = [FeatherWindow]::GetDlgItem($window, 12)
+                Wait-For 'media clock to advance during playback' {
+                    [FeatherWindow]::Text($window) -ceq "$([IO.Path]::GetFileName($media)) - Feather Media" -and
+                        [FeatherWindow]::Text($play) -ceq 'Pause' -and
+                        [FeatherWindow]::Text($status) -match '^0:0[1-4] / 0:0[45]$'
+                } | Out-Null
+                Command $window 2
+                Wait-For 'media pause' { [FeatherWindow]::Text($play) -ceq 'Play' } | Out-Null
+            }
+        }
+        Invoke-Smoke "$directory/feather-media.exe" $text ${function:Check-Error}
+    }
+    'Windows GUI smoke checks passed on local builds and all four extracted single-app ZIPs.'
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
