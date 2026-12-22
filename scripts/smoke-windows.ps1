@@ -135,6 +135,8 @@ function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check, [switch]
         $pidFound = [FeatherWindow]::OpenRegistered($Path, $class, $verb)
         if ($pidFound -le 0) { throw "Windows did not return a process for $Path." }
         $process = [Diagnostics.Process]::GetProcessById($pidFound)
+        # Keep a process handle alive so exit-code queries still work after ShellExecute closes its handle.
+        $null = $process.Handle
     } else {
         $process = Start-Process @start
     }
@@ -153,10 +155,11 @@ function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check, [switch]
         } else {
             & $Check $window $process
         }
-        [void][FeatherWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
-        if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0) {
-            throw "$Exe did not exit cleanly."
+        if (-not [FeatherWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) {
+            throw "Could not close the window for $Exe."
         }
+        if (-not $process.WaitForExit(5000)) { throw "$Exe did not close in five seconds." }
+        if ($process.ExitCode -ne 0) { throw "$Exe exited with code $($process.ExitCode)." }
     } catch {
         $dialog = [FeatherWindow]::Find($process.Id, '#32770')
         if ($dialog -ne [IntPtr]::Zero) {

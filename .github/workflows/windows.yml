@@ -48,7 +48,6 @@ jobs:
         run: ./scripts/smoke-windows.ps1 -AllowMissingAudioOutput
       - name: Build offline Feather Setup
         run: ./scripts/build-windows-setup.ps1
-      - run: ./scripts/smoke-windows.ps1 -AllowMissingAudioOutput -SetupOnly
       - uses: actions/upload-artifact@v4
         with:
           name: feather-windows-x64
@@ -57,10 +56,12 @@ jobs:
             dist/*.zip
           compression-level: 0
           if-no-files-found: error
-      - name: Capture the five apps in light and dark mode
+      - name: Capture the five apps in light, dark, and high contrast
         run: ./scripts/smoke-windows.ps1 -AppearanceOnly
       - uses: actions/upload-artifact@v4
         with:
           name: feather-appearance
           path: target/appearance/*.png
           if-no-files-found: warn
+      - name: Test Setup, upgrades, and Explorer registrations
+        run: ./scripts/smoke-windows.ps1 -AllowMissingAudioOutput -SetupOnly
