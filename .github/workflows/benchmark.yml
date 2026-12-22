@@ -1,0 +1,14 @@
+name: Windows comparison
+on:
+  push:
+    branches: [feather-windows-benchmark]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
+      - run: ./scripts/benchmark-windows.ps1
