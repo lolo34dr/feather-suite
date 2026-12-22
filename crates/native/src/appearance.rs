@@ -117,14 +117,16 @@ pub fn refresh_theme(window: Window) {
             },
             Ordering::Relaxed,
         );
-        let dark_frame = i32::from(!high_contrast && light == 0);
-        DwmSetWindowAttribute(window.raw(), 20, (&dark_frame as *const i32).cast(), 4);
-        RedrawWindow(
-            window.raw(),
-            null(),
-            null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-        );
+        if !window.raw().is_null() {
+            let dark_frame = i32::from(!high_contrast && light == 0);
+            DwmSetWindowAttribute(window.raw(), 20, (&dark_frame as *const i32).cast(), 4);
+            RedrawWindow(
+                window.raw(),
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
     }
 }
 
