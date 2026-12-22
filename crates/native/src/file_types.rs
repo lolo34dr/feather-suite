@@ -9,6 +9,7 @@ pub enum FileApp {
 
 impl FileApp {
     pub const ALL: [Self; 4] = [Self::Text, Self::Image, Self::Files, Self::Media];
+    pub const DEFAULT_CANDIDATES: [Self; 3] = [Self::Text, Self::Image, Self::Media];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -67,5 +68,51 @@ pub fn association_types(app: FileApp) -> &'static [&'static str] {
             ".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".3gp", ".mp3", ".m4a", ".aac", ".wav",
             ".wmv", ".wma", ".flac",
         ],
+    }
+}
+
+/// The mappings used by a Windows administrator's default associations policy.
+pub fn default_associations_xml() -> String {
+    use std::fmt::Write as _;
+    let mut xml =
+        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<DefaultAssociations>\r\n");
+    for app in FileApp::DEFAULT_CANDIDATES {
+        for extension in association_types(app) {
+            write!(
+                xml,
+                "  <Association Identifier=\"{}\" ProgId=\"{}\" ApplicationName=\"{}\" />\r\n",
+                extension,
+                app.prog_id(),
+                app.name()
+            )
+            .expect("writing to a String is infallible");
+        }
+    }
+    xml.push_str("</DefaultAssociations>\r\n");
+    xml
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn policy_contains_each_supported_extension_once_for_its_app() {
+        let xml = default_associations_xml();
+        assert!(xml.contains("<DefaultAssociations>"));
+        assert!(xml.ends_with("</DefaultAssociations>\r\n"));
+        let mut seen = BTreeSet::new();
+        for app in FileApp::DEFAULT_CANDIDATES {
+            for extension in association_types(app) {
+                assert!(seen.insert(extension));
+                assert!(xml.contains(&format!(
+                    "<Association Identifier=\"{extension}\" ProgId=\"{}\" ApplicationName=\"{}\" />",
+                    app.prog_id(), app.name()
+                )));
+            }
+        }
+        assert_eq!(xml.matches("<Association ").count(), seen.len());
+        assert!(!xml.contains(FileApp::Files.prog_id()));
     }
 }

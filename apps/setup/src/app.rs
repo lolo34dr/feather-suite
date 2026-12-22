@@ -48,16 +48,59 @@ impl Setup {
         }
     }
 
-    fn begin(&self, window: Window, selected: Option<Options>) {
+    fn begin(
+        &self,
+        window: Window,
+        work: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
         if self.job.borrow().is_some() {
             return;
         }
-        match Job::start(window, move || install::apply(selected)) {
+        match Job::start(window, work) {
             Ok(job) => {
                 *self.job.borrow_mut() = Some(job);
                 self.status.get().set_text("Working...");
                 self.busy(true);
             }
+            Err(error) => window.error(&error.to_string()),
+        }
+    }
+
+    fn default_apps_menu(&self, window: Window) {
+        const ALL_SETTINGS: u16 = 4;
+        const EXPORT: u16 = 5;
+        let mut items: Vec<_> = FileApp::DEFAULT_CANDIDATES
+            .into_iter()
+            .enumerate()
+            .map(|(index, app)| ((index + 1) as u16, app.name(), false))
+            .collect();
+        items.push((ALL_SETTINGS, "All Windows default apps", false));
+        items.push((EXPORT, "Export defaults for managed PCs...", false));
+        match popup(window, self.settings.get(), &items) {
+            Some(EXPORT) => self.export_defaults(window),
+            Some(ALL_SETTINGS) => default_apps(window, None),
+            Some(choice) => {
+                if let Some(app) = FileApp::DEFAULT_CANDIDATES.get(usize::from(choice - 1)) {
+                    self.status.get().set_text(
+                        "Choose the file types you want to open in Feather in Windows Settings.",
+                    );
+                    default_apps(window, Some(*app));
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn export_defaults(&self, window: Window) {
+        let filter = wide("Windows default associations (*.xml)\0*.xml\0\0");
+        match window.file_dialog(true, &filter, Some("xml"), Some("Feather-default-apps.xml".as_ref())) {
+            Ok(Some(path)) => self.begin(window, move || {
+                std::fs::write(&path, default_associations_xml()).map_err(|error| {
+                    format!("Could not save the Windows defaults file: {error}")
+                })?;
+                Ok("Exported the defaults file. A Windows administrator can deploy it through policy.".into())
+            }),
+            Ok(None) => {}
             Err(error) => window.error(&error.to_string()),
         }
     }
@@ -126,7 +169,7 @@ impl App for Setup {
                 self.status.set(window.child("STATIC", "Setup adds the selected apps to your Start menu.", STATUS, 0, 0));
                 self.desktop.set(window.child("BUTTON", "Create desktop shortcuts", 30, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
                 self.explorer.set(window.child("BUTTON", "Add Windows Explorer integration", 31, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
-                self.settings.set(window.child("BUTTON", "Default apps settings", SETTINGS, WS_TABSTOP, 0));
+                self.settings.set(window.child("BUTTON", "Default apps...", SETTINGS, WS_TABSTOP, 0));
                 // SAFETY: These synchronous checkbox messages use scalar arguments.
                 unsafe {
                     SendMessageW(self.desktop.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
@@ -148,16 +191,16 @@ impl App for Setup {
                             (SendMessageW(self.desktop.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize,
                              SendMessageW(self.explorer.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
                         };
-                        self.begin(window, Some(Options { apps: selected, desktop, explorer })); }
+                        self.begin(window, move || install::apply(Some(Options { apps: selected, desktop, explorer }))); }
                     else { window.error("Select at least one Feather app to install."); }
                 }
                 UNINSTALL if self.job.borrow().is_none() => {
                     if window.message("Remove the Feather apps installed by this setup and their Start menu shortcuts?",
                         "Feather Setup", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES {
-                        self.begin(window, None);
+                        self.begin(window, || install::apply(None));
                     }
                 }
-                SETTINGS => default_apps(window, None),
+                SETTINGS if self.job.borrow().is_none() => self.default_apps_menu(window),
                 CLOSE => window.close(),
                 _ => {}
             },
