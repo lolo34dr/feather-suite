@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(any(windows, test))]
+mod subtitles;
 
 #[cfg(windows)]
 fn main() {

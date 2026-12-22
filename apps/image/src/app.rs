@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -18,6 +18,23 @@ const ACTUAL: u16 = 5;
 const ZOOM_IN: u16 = 6;
 const ZOOM_OUT: u16 = 7;
 const EXIT: u16 = 8;
+const ROTATE: u16 = 9;
+const FULL: u16 = 10;
+const INFO: u16 = 11;
+const DEFAULT: u16 = 12;
+const FRAME_BACK: u16 = 13;
+const FRAME_NEXT: u16 = 14;
+const TOOLBAR: [(u16, &str, i32); 9] = [
+    (OPEN, "Open", 52),
+    (PREVIOUS, "Previous", 68),
+    (NEXT, "Next", 48),
+    (ZOOM_OUT, "−", 30),
+    (ZOOM_IN, "+", 30),
+    (FIT, "Fit", 40),
+    (ROTATE, "Rotate", 55),
+    (FULL, "Fullscreen", 78),
+    (INFO, "Info", 43),
+];
 const PIXEL_BYTES: usize = 96 * 1024 * 1024;
 const SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -26,23 +43,29 @@ struct Picture {
     width: i32,
     height: i32,
     pixels: Vec<u8>,
+    format: &'static str,
+    index: u32,
+    frames: u32,
+    rotation: u32,
 }
 
 fn supported(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
-            ["jpg", "jpeg", "png", "bmp"]
+            association_types(FileApp::Image)
                 .iter()
-                .any(|kind| ext.eq_ignore_ascii_case(kind))
+                .chain(&[".webp", ".avif", ".heif", ".heic", ".dds", ".jxl", ".dng"])
+                .any(|kind| ext.eq_ignore_ascii_case(&kind[1..]))
         })
 }
 
 fn open(path: PathBuf) -> Result<Picture, String> {
+    decode(path, 0, 0)
+}
+
+fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    if !supported(&path) {
-        return Err("Choose a JPEG, PNG, or BMP image.".into());
-    }
     let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() > SOURCE_BYTES {
         return Err("Choose a regular image file no larger than 128 MiB.".into());
@@ -78,18 +101,34 @@ fn open(path: PathBuf) -> Result<Picture, String> {
             )
             .map_err(decode_error)?;
         let container = decoder.GetContainerFormat().map_err(decode_error)?;
-        if ![
-            GUID_ContainerFormatJpeg,
-            GUID_ContainerFormatPng,
-            GUID_ContainerFormatBmp,
+        let format = [
+            (GUID_ContainerFormatJpeg, "JPEG"),
+            (GUID_ContainerFormatPng, "PNG"),
+            (GUID_ContainerFormatBmp, "BMP"),
+            (GUID_ContainerFormatGif, "GIF"),
+            (GUID_ContainerFormatTiff, "TIFF"),
+            (GUID_ContainerFormatIco, "ICO"),
+            (GUID_ContainerFormatWebp, "WebP"),
+            (GUID_ContainerFormatHeif, "HEIF / AVIF"),
+            (GUID_ContainerFormatDds, "DDS"),
+            (GUID_ContainerFormatRaw, "Camera RAW"),
         ]
-        .contains(&container)
-        {
-            return Err("Choose an image encoded as JPEG, PNG, or BMP.".into());
-        }
-        let frame = decoder.GetFrame(0).map_err(decode_error)?;
+        .into_iter()
+        .find(|(format, _)| *format == container)
+        .map_or("Windows image codec", |(_, label)| label);
+        let frames = decoder.GetFrameCount().map_err(decode_error)?;
+        let frame = decoder.GetFrame(index).map_err(decode_error)?;
+        let source: IWICBitmapSource = if rotation == 0 {
+            frame.cast().map_err(decode_error)?
+        } else {
+            let rotate = factory.CreateBitmapFlipRotator().map_err(decode_error)?;
+            rotate
+                .Initialize(&frame, WICBitmapTransformOptions(rotation as i32))
+                .map_err(decode_error)?;
+            rotate.cast().map_err(decode_error)?
+        };
         let (mut width, mut height) = (0, 0);
-        frame
+        source
             .GetSize(&mut width, &mut height)
             .map_err(decode_error)?;
         let size = u64::from(width)
@@ -101,7 +140,7 @@ fn open(path: PathBuf) -> Result<Picture, String> {
         let converter = factory.CreateFormatConverter().map_err(decode_error)?;
         converter
             .Initialize(
-                &frame,
+                &source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None::<&IWICPalette>,
@@ -124,6 +163,10 @@ fn open(path: PathBuf) -> Result<Picture, String> {
             width: width as i32,
             height: height as i32,
             pixels,
+            format,
+            index,
+            frames,
+            rotation,
         })
     }
 }
@@ -179,6 +222,9 @@ struct Viewer {
     picture: RefCell<Option<Picture>>,
     job: RefCell<Option<ImageJob>>,
     status: Cell<Window>,
+    tools: [Cell<Window>; TOOLBAR.len()],
+    info_panel: Cell<bool>,
+    full: Fullscreen,
     zoom: Cell<Option<f64>>,
     pan: Cell<(i32, i32)>,
     drag: Cell<Option<(i32, i32)>>,
@@ -225,7 +271,46 @@ impl Viewer {
     }
 
     fn view_height(&self, window: Window) -> i32 {
-        (window.client().bottom - window.scale(24)).max(0)
+        (window.client().bottom
+            - self.view_top(window)
+            - if self.full.active() {
+                0
+            } else {
+                window.scale(26)
+            })
+        .max(0)
+    }
+
+    fn view_top(&self, window: Window) -> i32 {
+        if self.full.active() {
+            0
+        } else {
+            window.scale(42)
+        }
+    }
+
+    fn layout(&self, window: Window) {
+        let r = window.client();
+        let visible = !self.full.active();
+        let mut x = window.scale(8);
+        let unit = (r.right - window.scale(12)).min(window.scale(509)).max(0);
+        for (button, (_, _, width)) in self.tools.iter().zip(TOOLBAR) {
+            button.get().show(visible);
+            let width = width * unit / 509;
+            button
+                .get()
+                .place(x, window.scale(6), width, window.scale(29));
+            x += width + window.scale(4);
+        }
+        self.status.get().show(visible);
+        self.status.get().place(
+            window.scale(10),
+            r.bottom - window.scale(22),
+            r.right - window.scale(20),
+            window.scale(22),
+        );
+        window.invalidate();
+        self.status(window);
     }
 
     fn scale(&self, window: Window, picture: &Picture) -> f64 {
@@ -240,17 +325,22 @@ impl Viewer {
         let value = self.picture.borrow().as_ref().map_or_else(
             || "Open an image or drop one here.".to_string(),
             |picture| {
-                format!(
-                    "{} × {} px    {:.0}%{}",
-                    picture.width,
-                    picture.height,
-                    self.scale(window, picture) * 100.0,
-                    if self.zoom.get().is_none() {
-                        "    Fit to window"
-                    } else {
-                        "    Drag to pan"
-                    }
-                )
+                let zoom = self.scale(window, picture) * 100.0;
+                let frame = if picture.frames > 1 {
+                    format!("    Frame {} / {}", picture.index + 1, picture.frames)
+                } else {
+                    String::new()
+                };
+                if self.info_panel.get() {
+                    format!(
+                        "{}    {} × {} px    {:.0}%{frame}",
+                        picture.format, picture.width, picture.height, zoom
+                    )
+                } else if self.zoom.get().is_none() {
+                    format!("Fit to window    {:.0}%{frame}", zoom)
+                } else {
+                    format!("{:.0}%    Drag to pan{frame}", zoom)
+                }
             },
         );
         self.status.get().set_text(value);
@@ -281,8 +371,9 @@ impl Viewer {
             let mut paint = std::mem::zeroed();
             let dc = BeginPaint(window.raw(), &mut paint);
             let area = self.view_height(window);
-            IntersectClipRect(dc, 0, 0, window.client().right, area);
-            FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
+            let top = self.view_top(window);
+            IntersectClipRect(dc, 0, top, window.client().right, top + area);
+            paint_canvas(dc, &paint.rcPaint);
             if let Some(pic) = self.picture.borrow().as_ref() {
                 let scale = self.scale(window, pic);
                 let width = ((f64::from(pic.width) * scale).round() as i32).max(1);
@@ -305,7 +396,7 @@ impl Viewer {
                 StretchDIBits(
                     dc,
                     (window.client().right - width) / 2 + x,
-                    (area - height) / 2 + y,
+                    top + (area - height) / 2 + y,
                     width,
                     height,
                     0,
@@ -325,7 +416,7 @@ impl Viewer {
     fn command(&self, window: Window, id: u16) {
         match id {
             OPEN if self.job.borrow().is_none() => {
-                let filter = wide("Images\0*.jpg;*.jpeg;*.png;*.bmp\0All files\0*.*\0\0");
+                let filter = wide("Images\0*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.webp;*.avif;*.heif;*.heic\0All files\0*.*\0\0");
                 match window.file_dialog(false, &filter, None, None) {
                     Ok(Some(path)) => self.begin(window, move || open(path)),
                     Ok(None) => {}
@@ -350,6 +441,32 @@ impl Viewer {
             ACTUAL => self.set_zoom(window, Some(1.0)),
             ZOOM_IN => self.change_zoom(window, 1.25),
             ZOOM_OUT => self.change_zoom(window, 0.8),
+            ROTATE | FRAME_BACK | FRAME_NEXT => {
+                let request = self.picture.borrow().as_ref().map(|picture| {
+                    let index = match id {
+                        FRAME_BACK => picture.index.checked_sub(1).unwrap_or(picture.frames - 1),
+                        FRAME_NEXT => (picture.index + 1) % picture.frames,
+                        _ => picture.index,
+                    };
+                    (
+                        picture.path.clone(),
+                        index,
+                        (picture.rotation + u32::from(id == ROTATE)) % 4,
+                    )
+                });
+                if let Some((path, index, rotation)) = request {
+                    self.begin(window, move || decode(path, index, rotation));
+                }
+            }
+            INFO => {
+                self.info_panel.set(!self.info_panel.get());
+                self.status(window);
+            }
+            FULL => {
+                self.full.toggle(window);
+                self.layout(window);
+            }
+            DEFAULT => default_apps(window, Some(FileApp::Image)),
             EXIT => window.close(),
             _ => {}
         }
@@ -363,7 +480,14 @@ impl App for Viewer {
                 menus(
                     window,
                     &[
-                        ("&File", &[(OPEN, "&Open...\tCtrl+O"), (EXIT, "E&xit")]),
+                        (
+                            "&File",
+                            &[
+                                (OPEN, "&Open...\tCtrl+O"),
+                                (DEFAULT, "Set as &default..."),
+                                (EXIT, "E&xit"),
+                            ],
+                        ),
                         (
                             "&View",
                             &[
@@ -371,6 +495,9 @@ impl App for Viewer {
                                 (ACTUAL, "&Actual Size\t1"),
                                 (ZOOM_IN, "Zoom &In\t+"),
                                 (ZOOM_OUT, "Zoom &Out\t-"),
+                                (ROTATE, "&Rotate right\tR"),
+                                (INFO, "Image &info\tI"),
+                                (FULL, "&Fullscreen\tF11"),
                             ],
                         ),
                         (
@@ -378,46 +505,29 @@ impl App for Viewer {
                             &[
                                 (PREVIOUS, "&Previous Image\tLeft"),
                                 (NEXT, "&Next Image\tRight"),
+                                (FRAME_BACK, "Previous frame\tPage Up"),
+                                (FRAME_NEXT, "Next frame\tPage Down"),
                             ],
                         ),
                     ],
                 );
                 self.status
                     .set(window.child("STATIC", "Open an image or drop one here.", 0, 0, 0));
-                // SAFETY: The live main window accepts shell drop messages.
-                unsafe { DragAcceptFiles(window.raw(), 1) };
+                for (button, (id, label, _)) in self.tools.iter().zip(TOOLBAR) {
+                    button.set(window.child("BUTTON", label, id, WS_TABSTOP, 0));
+                }
+                window.accept_drops();
                 if let Some(path) = std::env::args_os().nth(1) {
                     self.begin(window, move || open(path.into()));
                 }
             }
-            WM_SIZE => {
-                self.status.get().place(
-                    window.scale(8),
-                    self.view_height(window),
-                    window.client().right,
-                    window.scale(24),
-                );
-                window.invalidate();
-                self.status(window);
-            }
+            WM_SIZE => self.layout(window),
             WM_COMMAND => self.command(window, low(w)),
             WM_WORK => self.finish(window),
             WM_PAINT => self.paint(window),
             WM_DROPFILES => {
-                // SAFETY: WM_DROPFILES transfers ownership of HDROP. The buffer includes a NUL
-                // slot and DragFinish releases the handle once on every path.
-                let path = unsafe {
-                    let drop = w as _;
-                    let len = DragQueryFileW(drop, 0, null_mut(), 0);
-                    let mut name = vec![0; len as usize + 1];
-                    let copied = DragQueryFileW(drop, 0, name.as_mut_ptr(), name.len() as u32);
-                    DragFinish(drop);
-                    use std::os::windows::ffi::OsStringExt;
-                    (copied != 0).then(|| {
-                        PathBuf::from(std::ffi::OsString::from_wide(&name[..copied as usize]))
-                    })
-                };
-                if let Some(path) = path {
+                // SAFETY: WM_DROPFILES supplies an owned HDROP handle.
+                if let Some(path) = unsafe { dropped_file(w) } {
                     self.begin(window, move || open(path));
                 }
             }
@@ -462,6 +572,12 @@ impl App for Viewer {
             VK_RIGHT => NEXT,
             0x30 => FIT,
             0x31 => ACTUAL,
+            0x52 => ROTATE,
+            0x49 => INFO,
+            0x7A => FULL,
+            VK_ESCAPE if self.full.active() => FULL,
+            0x21 => FRAME_BACK,
+            0x22 => FRAME_NEXT,
             0x6B | 0xBB => ZOOM_IN,
             0x6D | 0xBD => ZOOM_OUT,
             _ => return false,
@@ -473,4 +589,53 @@ impl App for Viewer {
 
 pub fn run() {
     feather_native::run("Feather Image", 900, 650, Viewer::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wic_baseline_and_multi_frame_decode() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/formats");
+        for (filename, frame_count) in [
+            ("picture.png", 1),
+            ("picture.ico", 1),
+            ("pages.gif", 2),
+            ("pages.tiff", 2),
+        ] {
+            let picture =
+                open(root.join(filename)).unwrap_or_else(|error| panic!("{filename}: {error}"));
+            assert!(picture.width > 0 && picture.height > 0);
+            if frame_count == 2 {
+                assert_eq!(picture.frames, frame_count);
+                let later = decode(root.join(filename), 1, 1).unwrap();
+                assert_ne!(picture.pixels, later.pixels);
+            }
+            println!(
+                "WIC required {filename}: {} frames, {}",
+                picture.frames, picture.format
+            );
+        }
+        for filename in [
+            "picture.webp",
+            "picture.avif",
+            "picture.heic",
+            "picture.jxl",
+            "picture.tga",
+            "picture.dds",
+            "picture.svg",
+        ] {
+            match open(root.join(filename)) {
+                Ok(picture) => println!(
+                    "WIC optional {filename}: decoded {} × {} ({})",
+                    picture.width, picture.height, picture.format
+                ),
+                Err(error) => println!(
+                    "WIC optional {filename}: unavailable ({})",
+                    error.lines().next().unwrap_or_default()
+                ),
+            }
+        }
+    }
 }

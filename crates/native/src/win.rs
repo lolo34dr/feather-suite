@@ -1,3 +1,4 @@
+use crate::FileApp;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
-pub use windows_sys::Win32::System::SystemServices::SS_BLACKRECT;
+pub use windows_sys::Win32::System::SystemServices::{SS_BLACKRECT, SS_CENTER};
 
 pub use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
 pub use windows_sys::Win32::Graphics::Gdi::*;
@@ -14,13 +15,17 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 pub use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
 pub use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
-pub use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW};
+pub use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, RemoveWindowSubclass,
+    SetWindowSubclass,
+};
 pub use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_WORK: u32 = WM_APP + 1;
@@ -76,6 +81,12 @@ impl Window {
     pub fn child(self, class: &str, title: &str, id: u16, style: u32, ex_style: u32) -> Self {
         // SAFETY: Strings are NUL-terminated and live through creation. The parent owns the child.
         unsafe {
+            let push = class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_PUSHBUTTON as u32;
+            let style = if push {
+                style | BS_OWNERDRAW as u32
+            } else {
+                style
+            };
             let child = Self(CreateWindowExW(
                 ex_style,
                 wide(class).as_ptr(),
@@ -90,7 +101,14 @@ impl Window {
                 GetModuleHandleW(null()),
                 null(),
             ) as isize);
-            child.send(WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as usize, 1);
+            child.send(
+                WM_SETFONT,
+                crate::appearance::system_font(self.dpi()) as usize,
+                1,
+            );
+            if push {
+                crate::appearance::watch_button(child);
+            }
             child
         }
     }
@@ -119,6 +137,9 @@ impl Window {
                 | TBM_SETRANGEMIN
                 | EM_GETMODIFY
                 | EM_GETLINECOUNT
+                | EM_LINEFROMCHAR
+                | EM_LINEINDEX
+                | EM_SETMARGINS
                 | EM_SETREADONLY
         ));
         // SAFETY: These synchronous messages use integers or OS-managed handles.
@@ -174,10 +195,13 @@ impl Window {
         }
     }
 
+    pub(crate) fn dpi(self) -> u32 {
+        // SAFETY: GetDpiForWindow returns zero for invalid window handles.
+        unsafe { GetDpiForWindow(self.raw()) }.max(96)
+    }
+
     pub fn scale(self, units: i32) -> i32 {
-        // SAFETY: GetDpiForWindow accepts a window handle and returns zero for invalid handles.
-        (units * i32::try_from(unsafe { GetDpiForWindow(self.raw()) }.max(96)).unwrap_or(96) + 48)
-            / 96
+        (units * self.dpi() as i32 + 48) / 96
     }
 
     pub fn invalidate(self) {
@@ -328,7 +352,10 @@ pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
     // SAFETY: The UI lives on this thread. App stays at a stable address until the message loop
     // and window destruction finish. The procedure borrows App immutably, including on reentry.
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        }
+        crate::appearance::refresh_theme(Window::default());
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
@@ -340,7 +367,7 @@ pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
             lpfnWndProc: Some(procedure::<A>),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: crate::appearance::app_icon(),
             hbrBackground: (COLOR_WINDOW + 1) as _,
             lpszClassName: class_name.as_ptr(),
             ..std::mem::zeroed()
@@ -354,7 +381,7 @@ pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
             0,
             class_name.as_ptr(),
             wide(title).as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width * dpi / 96,
@@ -368,6 +395,7 @@ pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
             Window::default().error("Could not open the application window.");
             return;
         }
+        crate::appearance::refresh_theme(Window(hwnd as isize));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut message = std::mem::zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -401,6 +429,22 @@ unsafe extern "system" fn procedure<A: App>(
     // synchronous window lifetime. WM_GETMINMAXINFO supplies writable MINMAXINFO
     // storage and can arrive before WM_NCCREATE.
     unsafe {
+        if msg == WM_DPICHANGED {
+            // The suggested rectangle and DPI are valid for this synchronous notification.
+            let rect = &*(l as *const RECT);
+            EnumChildWindows(hwnd, Some(crate::appearance::scale_child), low(w) as isize);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(hwnd, WM_SIZE, 0, 0);
+            return 0;
+        }
         if msg == WM_GETMINMAXINFO {
             let limits = &mut *(l as *mut MINMAXINFO);
             let scale = Window(hwnd as isize);
@@ -411,6 +455,10 @@ unsafe extern "system" fn procedure<A: App>(
         if msg == WM_NCCREATE {
             let create = &*(l as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        let window = Window(hwnd as isize);
+        if let Some(result) = crate::appearance::theme_message(window, msg, w, l) {
+            return result;
         }
         let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const A;
         if msg == WM_NCDESTROY {
@@ -460,4 +508,57 @@ impl<T: Send + 'static> Job<T> {
 pub fn drive_type(root: &Path) -> u32 {
     // SAFETY: The NUL-terminated root path lives through the call.
     unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide(root).as_ptr()) }
+}
+
+pub fn default_apps(window: Window, app: Option<FileApp>) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let uri = app.map(|app| {
+        format!(
+            "ms-settings:defaultapps?registeredAppUser={}",
+            app.name().replace(' ', "%20")
+        )
+    });
+    // SAFETY: ShellExecute receives a fixed Settings URI, with no user-controlled argument.
+    let open = |uri: &str| unsafe {
+        ShellExecuteW(
+            window.raw(),
+            null(),
+            wide(uri).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    };
+    if uri.as_deref().is_none_or(|uri| !open(uri)) && !open("ms-settings:defaultapps") {
+        window.error("Open Windows Settings, then choose Apps and Default apps.");
+    }
+}
+
+impl Window {
+    pub fn show(self, visible: bool) {
+        // SAFETY: This changes visibility of a control on the current UI thread.
+        unsafe {
+            ShowWindow(self.raw(), if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+
+    pub fn accept_drops(self) {
+        // SAFETY: Win32 sends WM_DROPFILES to this window after registering it.
+        unsafe { DragAcceptFiles(self.raw(), 1) };
+    }
+}
+
+/// # Safety
+/// Call only for a WM_DROPFILES message. The function consumes its HDROP handle.
+pub unsafe fn dropped_file(value: WPARAM) -> Option<PathBuf> {
+    // SAFETY: The shell transfers ownership of HDROP, which is released once after the query.
+    unsafe {
+        let data = value as _;
+        let len = DragQueryFileW(data, 0, null_mut(), 0);
+        let mut name = vec![0; len as usize + 1];
+        let copied = DragQueryFileW(data, 0, name.as_mut_ptr(), name.len() as u32);
+        DragFinish(data);
+        (copied != 0).then(|| PathBuf::from(OsString::from_wide(&name[..copied as usize])))
+    }
 }

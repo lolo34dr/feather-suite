@@ -4,6 +4,8 @@
 mod app;
 #[cfg(windows)]
 mod install;
+#[cfg(windows)]
+mod registration;
 
 #[cfg(windows)]
 fn main() {

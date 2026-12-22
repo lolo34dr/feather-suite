@@ -25,6 +25,24 @@ pub struct Format {
     eol: Eol,
 }
 
+impl Format {
+    #[cfg(windows)]
+    pub fn label(self) -> (&'static str, &'static str) {
+        let encoding = match self.encoding {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf8Bom => "UTF-8 BOM",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+        };
+        let endings = match self.eol {
+            Eol::CrLf => "CRLF",
+            Eol::Lf => "LF",
+            Eol::Cr => "CR",
+        };
+        (encoding, endings)
+    }
+}
+
 pub fn decode(bytes: &[u8]) -> io::Result<(String, Format)> {
     let invalid = || {
         io::Error::new(
@@ -66,10 +84,12 @@ pub fn decode(bytes: &[u8]) -> io::Result<(String, Format)> {
             Encoding::Utf8,
         )
     };
-    if text.contains('\0') {
+    if text.chars().any(|character| {
+        character.is_control() && !matches!(character, '\r' | '\n' | '\t' | '\u{000c}')
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "This file contains NUL characters and cannot be edited as plain text.",
+            "This file contains binary control characters and cannot be edited as plain text.",
         ));
     }
 

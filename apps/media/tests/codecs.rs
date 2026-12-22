@@ -100,3 +100,69 @@ fn windows_decodes_mp3_and_h264_aac() -> windows::core::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn report_media_container_and_codec_coverage() -> windows::core::Result<()> {
+    let _platform = MediaFoundation::start()?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/formats");
+    for &(files, stream, major, formats) in &[
+        (
+            &[
+                "h264.mkv",
+                "mjpeg.avi",
+                "h264.mov",
+                "vp8.webm",
+                "vp9.webm",
+                "wmv2.wmv",
+                "mpeg1.mpg",
+                "h264.ts",
+                "h264.m2ts",
+                "flv1.flv",
+                "h264.3gp",
+                "av1.mp4",
+            ][..],
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+            MFMediaType_Video,
+            &[MFVideoFormat_NV12, MFVideoFormat_YUY2][..],
+        ),
+        (
+            &[
+                "tone.aac",
+                "tone.m4a",
+                "tone.flac",
+                "tone.wav",
+                "tone.ogg",
+                "tone.opus",
+                "tone.wma",
+                "tone.aiff",
+                "tone.wv",
+                "alac.m4a",
+            ][..],
+            MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+            MFMediaType_Audio,
+            &[MFAudioFormat_PCM][..],
+        ),
+    ] {
+        for filename in files {
+            let mut last_error = None;
+            let decoded = formats.iter().any(|format| {
+                match decode(&fixtures.join(filename), stream, &major, format) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        last_error = Some(error.code());
+                        false
+                    }
+                }
+            });
+            println!(
+                "Media Foundation {filename}: {}",
+                if decoded {
+                    "decoded".to_string()
+                } else {
+                    format!("unavailable {last_error:?}")
+                }
+            );
+        }
+    }
+    Ok(())
+}

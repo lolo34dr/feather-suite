@@ -17,7 +17,7 @@ pub enum Operation {
         moving: bool,
     },
     Recycle(PathBuf),
-    Open(PathBuf),
+    Open(PathBuf, bool),
 }
 
 impl Operation {
@@ -50,23 +50,42 @@ impl Operation {
                 shell_operation(window, &from, Some((&folder, moving)))
             }
             Self::Recycle(path) => shell_operation(window, &path, None),
-            Self::Open(path) => {
-                // SAFETY: The strings live throughout ShellExecuteW on the COM worker.
+            Self::Open(path, chooser) => {
                 let _apartment = Apartment::new().map_err(|error| error.to_string())?;
-                let result = unsafe {
-                    ShellExecuteW(
-                        HWND(window.raw()),
-                        PCWSTR::null(),
-                        PCWSTR(wide(path).as_ptr()),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                    )
-                };
-                if result.0 as isize > 32 {
-                    Ok(())
-                } else {
-                    Err(format!("Windows could not open this item using its default application (shell error {}).", result.0 as isize))
+                let buffer = wide(&path);
+                // SAFETY: Both shell operations receive an absolute file path in a live buffer.
+                unsafe {
+                    if !chooser {
+                        let result = ShellExecuteW(
+                            HWND(window.raw()),
+                            PCWSTR::null(),
+                            PCWSTR(buffer.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                        );
+                        let code = result.0 as isize;
+                        if code > 32 {
+                            return Ok(());
+                        }
+                        if code != 31 {
+                            return Err(format!(
+                                "Windows could not open this file (shell error {code})."
+                            ));
+                        }
+                    }
+                    let data = OPENASINFO {
+                        pcszFile: PCWSTR(buffer.as_ptr()),
+                        pcszClass: PCWSTR::null(),
+                        oaifInFlags: OAIF_EXEC,
+                    };
+                    SHOpenWithDialog(HWND(window.raw()), &data).map_err(|error| {
+                        format!(
+                            "Windows could not open this file.
+
+{error}"
+                        )
+                    })
                 }
             }
         }

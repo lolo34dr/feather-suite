@@ -1,3 +1,4 @@
+use crate::subtitles::{self, Cue};
 use feather_native::*;
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -15,6 +16,50 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 const OPEN: u16 = 1;
 const PLAY: u16 = 2;
 const EXIT: u16 = 3;
+const FULL: u16 = 4;
+const CAPTIONS: u16 = 5;
+const AUDIO: u16 = 6;
+const DEFAULT: u16 = 7;
+
+struct AudioTrack {
+    index: u32,
+    label: String,
+    selected: bool,
+}
+
+fn audio_tracks(item: &IMFPMediaItem) -> windows::core::Result<Vec<AudioTrack>> {
+    // SAFETY: All Media Foundation interfaces are scoped to this player's UI apartment.
+    unsafe {
+        let source: IMFMediaSource = item.GetObject()?.cast()?;
+        let description = source.CreatePresentationDescriptor()?;
+        let count = item.GetNumberOfStreams()?.min(256);
+        let mut tracks = Vec::new();
+        for index in 0..count {
+            let mut enabled = BOOL(0);
+            let mut descriptor = None;
+            description.GetStreamDescriptorByIndex(index, &mut enabled, &mut descriptor)?;
+            let Some(descriptor) = descriptor else {
+                continue;
+            };
+            if descriptor.GetMediaTypeHandler()?.GetMajorType()? == MFMediaType_Audio {
+                let language = item
+                    .GetStreamAttribute(index, &MF_SD_LANGUAGE)
+                    .ok()
+                    .and_then(|value| windows::core::BSTR::try_from(&value).ok());
+                let mut label = format!("Audio track {}", tracks.len() + 1);
+                if let Some(language) = language.filter(|language| !language.is_empty()) {
+                    label.push_str(&format!(" ({language})"));
+                }
+                tracks.push(AudioTrack {
+                    index,
+                    label,
+                    selected: item.GetStreamSelection(index)?.as_bool(),
+                });
+            }
+        }
+        Ok(tracks)
+    }
+}
 const VIDEO_PAINT: u32 = WM_APP + 2;
 const POSITION_TIMER: usize = 1;
 const SEEK_STEPS: i64 = 10_000;
@@ -163,17 +208,20 @@ struct Player {
     ready: Cell<bool>,
     ended: Cell<bool>,
     dragging: Cell<bool>,
+    full: Fullscreen,
+    full_button: Cell<Window>,
+    audio_button: Cell<Window>,
+    caption_button: Cell<Window>,
+    subtitle_text: Cell<Window>,
+    cues: RefCell<Vec<Cue>>,
+    captions_on: Cell<bool>,
+    caption_job: RefCell<Option<Job<std::io::Result<Vec<Cue>>>>>,
+    position: Cell<i64>,
+    resume: Cell<Option<(i64, bool)>>,
 }
 
 fn local_media(path: PathBuf) -> Result<PathBuf, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    if !path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mp3"))
-    {
-        return Err("Choose an MP4 or MP3 file. Other extensions are outside this version's playback scope.".into());
-    }
     let metadata = fs::metadata(&path)
         .map_err(|error| format!("Could not open {}.\n\n{error}", path.display()))?;
     if !metadata.is_file() {
@@ -200,30 +248,151 @@ impl Player {
     fn layout(&self, window: Window) {
         let r = window.client();
         let scale = |units| window.scale(units);
-        let y = (r.bottom - scale(68)).max(0);
         let margin = scale(8);
-        let row = scale(24);
-        self.video.get().place(0, 0, r.right, y);
-        self.open.get().place(margin, y + margin, scale(70), row);
-        self.play.get().place(scale(86), y + margin, scale(70), row);
+        let row = scale(26);
+        let bar = if self.full.active() { 0 } else { scale(78) };
+        let captions = if self.captions_on.get() { scale(48) } else { 0 };
+        let y = (r.bottom - bar).max(0);
+        self.video.get().place(0, 0, r.right, y - captions);
+        self.subtitle_text.get().show(captions > 0);
+        self.subtitle_text
+            .get()
+            .place(margin, y - captions, r.right - 2 * margin, captions);
+        let controls = [
+            (&self.open, 55),
+            (&self.play, 58),
+            (&self.audio_button, 56),
+            (&self.caption_button, 70),
+            (&self.full_button, 76),
+        ];
+        let mut x = margin;
+        for (control, width) in controls {
+            control.get().show(bar > 0);
+            control.get().place(x, y + margin, scale(width), row);
+            x += scale(width + 4);
+        }
+        for control in [&self.seek, &self.volume, &self.volume_label, &self.status] {
+            control.get().show(bar > 0);
+        }
         self.status.get().place(
-            scale(164),
+            x + margin,
             y + margin + scale(3),
-            r.right - scale(164) - margin,
+            r.right - x - 2 * margin,
             row,
         );
         self.seek
             .get()
-            .place(margin, y + row + margin, r.right - scale(190), row);
+            .place(margin, y + row + 2 * margin, r.right - scale(185), row);
         self.volume_label.get().place(
-            r.right - scale(175),
-            y + row + margin + scale(3),
+            r.right - scale(174),
+            y + row + 2 * margin + scale(5),
             scale(60),
             row,
         );
         self.volume
             .get()
-            .place(r.right - scale(115), y + row + margin, scale(106), row);
+            .place(r.right - scale(115), y + row + 2 * margin, scale(106), row);
+        self.video.get().invalidate();
+    }
+
+    fn show_caption(&self) {
+        let position = self.position.get();
+        let text = self
+            .cues
+            .borrow()
+            .iter()
+            .rev()
+            .find(|cue| cue.start <= position && position < cue.end)
+            .map(|cue| cue.text.replace('\n', "\r\n"))
+            .unwrap_or_default();
+        self.subtitle_text.get().set_text(text);
+    }
+
+    fn captions(&self, window: Window) {
+        if self.caption_job.borrow().is_some() {
+            return;
+        }
+        let mut options = vec![
+            (1, "Off", !self.captions_on.get()),
+            (2, "Open subtitle file...", false),
+        ];
+        if !self.cues.borrow().is_empty() {
+            options.push((3, "Loaded subtitle track", self.captions_on.get()));
+        }
+        match popup(window, self.caption_button.get(), &options) {
+            Some(id @ (1 | 3)) => {
+                self.captions_on.set(id == 3);
+                self.show_caption();
+                self.layout(window);
+            }
+            Some(2) => {
+                let filter = wide("Subtitles\0*.srt;*.vtt;*.ass\0All files\0*.*\0\0");
+                match window.file_dialog(false, &filter, None, None) {
+                    Ok(Some(path)) => match Job::start(window, move || subtitles::load(&path)) {
+                        Ok(job) => *self.caption_job.borrow_mut() = Some(job),
+                        Err(error) => window.error(&error.to_string()),
+                    },
+                    Ok(None) => {}
+                    Err(error) => window.error(&error.to_string()),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn choose_audio(&self, window: Window) {
+        let Some(player) = self.player().filter(|_| self.ready.get()) else {
+            return;
+        };
+        // SAFETY: Reads the selected media item from the current UI apartment.
+        let Ok(item) = (unsafe { player.GetMediaItem() }) else {
+            return;
+        };
+        let tracks = match audio_tracks(&item) {
+            Ok(tracks) if !tracks.is_empty() => tracks,
+            _ => {
+                window.message(
+                    "Windows did not provide selectable audio tracks for this file.",
+                    "Feather Media",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                return;
+            }
+        };
+        let menu: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| ((index + 1) as u16, track.label.as_str(), track.selected))
+            .collect();
+        let Some(selected) = popup(window, self.audio_button.get(), &menu) else {
+            return;
+        };
+        let chosen = &tracks[usize::from(selected - 1)];
+        if chosen.selected {
+            return;
+        }
+        let state = (self.position.get(), self.playing.get());
+        // SAFETY: Stream selections belong to this media item. SetMediaItem applies them
+        // asynchronously. The ready event restores the previous clock and play/pause state.
+        let result = unsafe {
+            tracks
+                .iter()
+                .try_for_each(|track| {
+                    item.SetStreamSelection(track.index, track.index == chosen.index)
+                })
+                .and_then(|()| player.SetMediaItem(&item))
+        };
+        match result {
+            Ok(()) => {
+                self.resume.set(Some(state));
+                self.set_playing(window, false);
+            }
+            Err(error) => window.error(&format!(
+                "Could not select the audio track.
+
+{error}"
+            )),
+        }
     }
 
     fn set_playing(&self, window: Window, playing: bool) {
@@ -252,6 +421,8 @@ impl Player {
         self.ready.set(false);
         self.ended.set(false);
         self.dragging.set(false);
+        self.position.set(0);
+        self.resume.set(None);
         self.duration.set(0);
         self.set_playing(window, false);
         self.play.get().enable(false);
@@ -332,6 +503,23 @@ impl Player {
     }
 
     fn finish(&self, window: Window) {
+        let captions = self.caption_job.borrow().as_ref().and_then(Job::poll);
+        if let Some(captions) = captions {
+            self.caption_job.borrow_mut().take();
+            match captions.and_then(|result| result) {
+                Ok(cues) => {
+                    *self.cues.borrow_mut() = cues;
+                    self.captions_on.set(true);
+                    self.show_caption();
+                    self.layout(window);
+                }
+                Err(error) => window.error(&format!(
+                    "Could not read the subtitles.
+
+{error}"
+                )),
+            }
+        }
         let resolved = self.resolving.borrow().as_ref().and_then(Job::poll);
         if let Some(resolved) = resolved {
             self.resolving.borrow_mut().take();
@@ -340,6 +528,10 @@ impl Player {
                 .and_then(|result| result)
             {
                 Ok(path) => {
+                    self.cues.borrow_mut().clear();
+                    self.caption_job.borrow_mut().take();
+                    self.captions_on.set(false);
+                    self.layout(window);
                     if let Err(error) = self.initialize(window, path) {
                         self.error(window, &error.message());
                     }
@@ -366,8 +558,16 @@ impl Player {
                     self.seek.get().enable(duration > 0);
                     self.set_volume(window);
                     if !self.ready.get() { continue; }
-                    // SAFETY: Play is a nonblocking request on this ready player.
-                    if let Err(error) = unsafe { player.Play() } { self.error(window, &error.to_string()); }
+                    // SAFETY: Playback and position updates are queued on this player's apartment.
+                    let result = unsafe {
+                        if let Some((position, playing)) = self.resume.take() {
+                            if position > 0 && duration > 0 {
+                                let _ = player.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(position.min(duration)));
+                            }
+                            if playing { player.Play() } else { Ok(()) }
+                        } else { player.Play() }
+                    };
+                    if let Err(error) = result { self.error(window, &error.to_string()); }
                 }
                 Event::Playing => {
                     self.ended.set(false);
@@ -438,6 +638,10 @@ impl Player {
                 .and_then(|value| i64::try_from(&value).ok())
                 .unwrap_or(0)
         };
+        self.position.set(position);
+        if self.captions_on.get() {
+            self.show_caption();
+        }
         if duration > 0 {
             let slider = (i128::from(position.clamp(0, duration)) * i128::from(SEEK_STEPS)
                 / i128::from(duration)) as isize;
@@ -471,7 +675,7 @@ impl Player {
     fn command(&self, window: Window, id: u16) {
         match id {
             OPEN => {
-                let filter = wide("Media files\0*.mp4;*.mp3\0All files\0*.*\0\0");
+                let filter = wide("Media files\0*.mp4;*.mkv;*.avi;*.mov;*.webm;*.wmv;*.mpeg;*.ts;*.mp3;*.m4a;*.aac;*.flac;*.wav;*.ogg;*.opus\0All files\0*.*\0\0");
                 match window.file_dialog(false, &filter, None, None) {
                     Ok(Some(path)) => self.begin(window, path),
                     Ok(None) => {}
@@ -479,6 +683,13 @@ impl Player {
                 }
             }
             PLAY => self.toggle(window),
+            FULL => {
+                self.full.toggle(window);
+                self.layout(window);
+            }
+            CAPTIONS => self.captions(window),
+            AUDIO => self.choose_audio(window),
+            DEFAULT => default_apps(window, Some(FileApp::Media)),
             EXIT => window.close(),
             _ => {}
         }
@@ -514,8 +725,23 @@ impl App for Player {
                 menus(
                     window,
                     &[
-                        ("&File", &[(OPEN, "&Open...\tCtrl+O"), (EXIT, "E&xit")]),
-                        ("&Playback", &[(PLAY, "&Play / Pause\tSpace")]),
+                        (
+                            "&File",
+                            &[
+                                (OPEN, "&Open...\tCtrl+O"),
+                                (DEFAULT, "Set as &default..."),
+                                (EXIT, "E&xit"),
+                            ],
+                        ),
+                        (
+                            "&Playback",
+                            &[
+                                (PLAY, "&Play / Pause\tSpace"),
+                                (FULL, "&Fullscreen\tF11"),
+                                (AUDIO, "&Audio tracks"),
+                                (CAPTIONS, "&Subtitles"),
+                            ],
+                        ),
                     ],
                 );
                 self.video
@@ -524,6 +750,21 @@ impl App for Player {
                     .set(window.child("BUTTON", "Open...", OPEN, WS_TABSTOP, 0));
                 self.play
                     .set(window.child("BUTTON", "Play", PLAY, WS_TABSTOP, 0));
+                self.full_button
+                    .set(window.child("BUTTON", "Fullscreen", FULL, WS_TABSTOP, 0));
+                self.caption_button.set(window.child(
+                    "BUTTON",
+                    "Subtitles",
+                    CAPTIONS,
+                    WS_TABSTOP,
+                    0,
+                ));
+                self.audio_button
+                    .set(window.child("BUTTON", "Audio", AUDIO, WS_TABSTOP, 0));
+                self.subtitle_text
+                    .set(window.child("STATIC", "", 15, SS_CENTER, 0));
+                self.subtitle_text.get().show(false);
+                window.accept_drops();
                 self.seek.set(window.child(
                     "msctls_trackbar32",
                     "Seek",
@@ -565,6 +806,12 @@ impl App for Player {
             }
             WM_COMMAND if high(w) == 0 => self.command(window, low(w)),
             WM_WORK => self.finish(window),
+            WM_DROPFILES => {
+                // SAFETY: The shell transfers an owned drop handle in this message.
+                if let Some(path) = unsafe { dropped_file(w) } {
+                    self.begin(window, path);
+                }
+            }
             WM_SIZE => {
                 self.layout(window);
                 self.video.get().invalidate();
@@ -610,7 +857,9 @@ impl App for Player {
     }
 
     fn key(&self, window: Window, key: u16) -> bool {
-        if key == 0x4F && key_down(VK_CONTROL) {
+        if key == 0x7A || (key == VK_ESCAPE && self.full.active()) {
+            self.command(window, FULL);
+        } else if key == 0x4F && key_down(VK_CONTROL) {
             self.command(window, OPEN);
         } else if key == VK_SPACE && !self.open.get().has_focus() {
             self.toggle(window);

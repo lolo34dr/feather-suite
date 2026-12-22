@@ -16,9 +16,19 @@ const COPY: u16 = 8;
 const PASTE: u16 = 9;
 const FIND: u16 = 10;
 const FIND_NEXT: u16 = 11;
+const WRAP: u16 = 12;
+const DEFAULT: u16 = 13;
+const SELECTED: u32 = WM_APP + 3;
+const TOOLS: [(u16, &str, i32); 5] = [
+    (NEW, "New", 60),
+    (OPEN, "Open", 65),
+    (SAVE, "Save", 65),
+    (FIND, "Find", 65),
+    (WRAP, "Wrap", 96),
+];
 const EDIT: u16 = 100;
 const QUERY: u16 = 101;
-const FILTER: &str = "Text documents\0*.txt\0All files\0*.*\0\0";
+const FILTER: &str = "Text documents\0*.txt;*.log;*.md;*.ini;*.csv;*.json\0All files\0*.*\0\0";
 
 #[derive(Default)]
 struct Editor {
@@ -31,6 +41,9 @@ struct Editor {
     job: RefCell<Option<Job<io::Result<Change>>>>,
     finding: Cell<bool>,
     can_close: Cell<bool>,
+    wrap: Cell<bool>,
+    status: Cell<Window>,
+    tools: [Cell<Window>; TOOLS.len()],
 }
 
 enum Action {
@@ -82,34 +95,116 @@ fn save(path: &Path, text: &[u16], format: Format) -> io::Result<()> {
 }
 
 impl Editor {
+    fn make_edit(&self, window: Window) -> Window {
+        let horizontal = if self.wrap.get() {
+            0
+        } else {
+            WS_HSCROLL | ES_AUTOHSCROLL as u32
+        };
+        let edit = window.child(
+            "EDIT",
+            "",
+            EDIT,
+            WS_TABSTOP
+                | WS_VSCROLL
+                | horizontal
+                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32,
+            WS_EX_CLIENTEDGE,
+        );
+        edit.send(EM_SETLIMITTEXT, MAX_BYTES * 2, 0);
+        let padding = window.scale(12);
+        edit.send(EM_SETMARGINS, 3, (padding << 16 | padding) as isize);
+        // SAFETY: Subclasses only this live editor on its UI thread.
+        unsafe { SetWindowSubclass(edit.raw(), Some(edit_proc), 1, window.raw() as usize) };
+        edit
+    }
+
+    fn status(&self) {
+        let editor = self.edit.get();
+        let (_, end) = editor.selection();
+        let line = editor.send(EM_LINEFROMCHAR, end, 0).max(0);
+        let start = editor.send(EM_LINEINDEX, line as usize, 0).max(0) as usize;
+        let (encoding, endings) = self.format.get().label();
+        self.status.get().set_text(format!(
+            "Ln {}   Col {}     {}     {}     Wrap {}",
+            line + 1,
+            end.saturating_sub(start) + 1,
+            encoding,
+            endings,
+            if self.wrap.get() { "on" } else { "off" }
+        ));
+    }
+
+    fn toggle_wrap(&self, window: Window) {
+        use std::os::windows::ffi::OsStringExt;
+        let old = self.edit.get();
+        let text = std::ffi::OsString::from_wide(&old.text());
+        let (start, end) = old.selection();
+        let modified = old.send(EM_GETMODIFY, 0, 0);
+        self.wrap.set(!self.wrap.get());
+        let edit = self.make_edit(window);
+        self.edit.set(edit);
+        edit.set_text(text);
+        edit.send(EM_SETSEL, start, end as isize);
+        edit.send(EM_SETMODIFY, modified as usize, 0);
+        // SAFETY: The previous edit control is owned by this UI thread.
+        unsafe {
+            DestroyWindow(old.raw());
+        }
+        self.layout(window);
+        edit.focus();
+        edit.send(EM_SCROLLCARET, 0, 0);
+        self.status();
+        self.title(window);
+    }
+
     fn layout(&self, window: Window) {
         let r = window.client();
+        let toolbar = window.scale(42);
         let row = if self.finding.get() {
-            window.scale(35)
+            window.scale(36)
         } else {
             0
         };
-        let margin = window.scale(6);
-        let button = window.scale(84);
+        let margin = window.scale(8);
+        let mut x = margin;
+        for (button, (_, _, width)) in self.tools.iter().zip(TOOLS) {
+            button
+                .get()
+                .place(x, margin, window.scale(width), toolbar - 2 * margin);
+            x += window.scale(width + 5);
+        }
+        let button = window.scale(82);
         self.query.get().place(
             margin,
-            margin,
+            toolbar,
             (r.right - 4 * margin - button * 3).max(button),
-            if row > 0 { row - 2 * margin } else { 0 },
+            row.saturating_sub(margin),
         );
         self.next.get().place(
             r.right - button * 3 - 2 * margin,
-            margin,
+            toolbar,
             button,
-            row.saturating_sub(2 * margin),
+            row.saturating_sub(margin),
         );
         self.notice.get().place(
             r.right - button * 2 - margin,
-            margin,
+            toolbar + window.scale(4),
             button * 2,
-            row.saturating_sub(2 * margin),
+            row.saturating_sub(margin),
         );
-        self.edit.get().place(0, row, r.right, r.bottom - row);
+        self.edit.get().place(
+            margin,
+            toolbar + row,
+            r.right - 2 * margin,
+            r.bottom - toolbar - row - window.scale(30),
+        );
+        self.status.get().place(
+            margin + window.scale(4),
+            r.bottom - window.scale(22),
+            r.right - 2 * margin,
+            window.scale(22),
+        );
     }
 
     fn set_find(&self, window: Window, visible: bool) {
@@ -147,6 +242,7 @@ impl Editor {
             edit.send(EM_SETSEL, index, (index + needle.len()) as isize);
             edit.send(EM_SCROLLCARET, 0, 0);
             self.notice.get().set_text("");
+            self.status();
         } else {
             self.notice.get().set_text("Text not found");
         }
@@ -172,6 +268,7 @@ impl Editor {
         self.edit.get().set_text(text);
         self.edit.get().send(EM_SETMODIFY, 0, 0);
         self.title(window);
+        self.status();
     }
 
     fn begin(&self, window: Window, work: impl FnOnce() -> io::Result<Change> + Send + 'static) {
@@ -298,6 +395,8 @@ impl Editor {
             }
             FIND => self.set_find(window, true),
             FIND_NEXT => self.find(),
+            WRAP => self.toggle_wrap(window),
+            DEFAULT => default_apps(window, Some(FileApp::Text)),
             _ => {}
         }
     }
@@ -318,6 +417,7 @@ impl App for Editor {
                                 (SAVE, "&Save\tCtrl+S"),
                                 (SAVE_AS, "Save &As...\tCtrl+Shift+S"),
                                 (0, ""),
+                                (DEFAULT, "Set as &default..."),
                                 (EXIT, "E&xit"),
                             ],
                         ),
@@ -332,21 +432,18 @@ impl App for Editor {
                                 (0, ""),
                                 (FIND, "&Find...\tCtrl+F"),
                                 (FIND_NEXT, "Find &Next\tF3"),
+                                (WRAP, "&Word wrap\tCtrl+W"),
                             ],
                         ),
                     ],
                 );
-                self.edit.set(window.child(
-                    "EDIT",
-                    "",
-                    EDIT,
-                    WS_TABSTOP
-                        | WS_VSCROLL
-                        | WS_HSCROLL
-                        | (ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL) as u32,
-                    WS_EX_CLIENTEDGE,
-                ));
-                self.edit.get().send(EM_SETLIMITTEXT, MAX_BYTES * 2, 0);
+                self.edit.set(self.make_edit(window));
+                self.status.set(window.child("STATIC", "", 104, 0, 0));
+                for (button, (id, label, _)) in self.tools.iter().zip(TOOLS) {
+                    button.set(window.child("BUTTON", label, id, WS_TABSTOP, 0));
+                }
+                self.status();
+                window.accept_drops();
                 self.query.set(window.child(
                     "EDIT",
                     "",
@@ -368,6 +465,15 @@ impl App for Editor {
             WM_COMMAND if low(w) == EDIT && high(w) == EN_CHANGE as u16 => {
                 if self.job.borrow().is_none() {
                     self.title(window);
+                    self.status();
+                }
+            }
+            SELECTED => self.status(),
+            WM_DROPFILES => {
+                // SAFETY: WM_DROPFILES transfers ownership of the drop handle.
+                let path = unsafe { dropped_file(w) };
+                if let Some(path) = path.filter(|_| self.job.borrow().is_none()) {
+                    self.replace(window, Action::Open(path));
                 }
             }
             WM_COMMAND if high(w) == 0 => self.command(window, low(w)),
@@ -398,6 +504,7 @@ impl App for Editor {
                 b'S' if key_down(VK_SHIFT) => SAVE_AS,
                 b'S' => SAVE,
                 b'F' => FIND,
+                b'W' => WRAP,
                 _ => return false,
             }
         } else if key == 0x72 || (key == VK_RETURN && self.query.get().has_focus()) {
@@ -411,6 +518,27 @@ impl App for Editor {
             self.command(window, command);
         }
         true
+    }
+}
+
+unsafe extern "system" fn edit_proc(
+    hwnd: *mut std::ffi::c_void,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    parent: usize,
+) -> LRESULT {
+    // SAFETY: The edit subclass runs on the UI thread and removes itself upon destruction.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(edit_proc), id);
+        }
+        let result = DefSubclassProc(hwnd, msg, w, l);
+        if matches!(msg, WM_KEYUP | WM_LBUTTONUP | WM_SETFOCUS) {
+            PostMessageW(parent as _, SELECTED, 0, 0);
+        }
+        result
     }
 }
 

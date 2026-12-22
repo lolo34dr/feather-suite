@@ -3,7 +3,7 @@ use feather_native::*;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -26,6 +26,65 @@ const REFRESH: u16 = 12;
 const APPLY: u16 = 13;
 const CANCEL: u16 = 14;
 const EXIT: u16 = 15;
+const OPEN_WITH: u16 = 16;
+const PREVIEW: u16 = 17;
+const PLACES: u16 = 40;
+const CRUMBS: u16 = 50;
+const PLACE_NAMES: [&str; 5] = ["Home", "Desktop", "Documents", "Downloads", "Pictures"];
+
+fn places() -> [Option<PathBuf>; 5] {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::*;
+    [
+        FOLDERID_Profile,
+        FOLDERID_Desktop,
+        FOLDERID_Documents,
+        FOLDERID_Downloads,
+        FOLDERID_Pictures,
+    ]
+    .map(|id| {
+        // SAFETY: Copy the Known Folder path while live and free the COM allocation once.
+        unsafe {
+            let path = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+            let path_buf = PathBuf::from(OsString::from_wide(path.as_wide()));
+            CoTaskMemFree(Some(path.0.cast()));
+            Some(path_buf)
+        }
+    })
+}
+
+fn preview(path: &Path) -> io::Result<String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut result = name.into_owned();
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(format!("{result}\r\n\r\nFolder"));
+    }
+    result.push_str(&format!("\r\n\r\n{} bytes", metadata.len()));
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if extension.is_empty()
+        || association_types(FileApp::Text)
+            .iter()
+            .any(|kind| extension.eq_ignore_ascii_case(&kind[1..]))
+    {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(8192).read_to_end(&mut bytes)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if !text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+            {
+                result.push_str("\r\n\r\n");
+                result.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+            }
+        }
+    }
+    Ok(result)
+}
 
 struct Entry {
     name: OsString,
@@ -181,6 +240,13 @@ struct Browser {
     refresh_after_operation: Cell<bool>,
     clear_cut: Cell<bool>,
     transfer: RefCell<Option<(PathBuf, bool)>>,
+    sidebar: [Cell<Window>; 5],
+    locations: RefCell<[Option<PathBuf>; 5]>,
+    breadcrumbs: [Cell<Window>; 5],
+    trail: RefCell<Vec<PathBuf>>,
+    detail: Cell<Window>,
+    detail_open: Cell<bool>,
+    preview_job: RefCell<Option<Job<io::Result<String>>>>,
 }
 
 impl Browser {
@@ -188,7 +254,7 @@ impl Browser {
         let width = window.client().right;
         let height = window.client().bottom;
         let unit = |n| window.scale(n);
-        let margin = unit(6);
+        let margin = unit(8);
         let button = unit(68);
         let line = unit(26);
         for (index, control) in [self.back.get(), self.forward.get(), self.up.get()]
@@ -209,33 +275,127 @@ impl Browser {
         self.go
             .get()
             .place(width - button - margin, margin, button, line);
-        let naming = self.name_action.borrow().is_some();
         let row = line + 2 * margin;
+        let sidebar = unit(108);
+        let details = if self.detail_open.get() {
+            (width / 3).min(unit(270))
+        } else {
+            0
+        };
+        let trail_count = self.trail.borrow().len().max(1) as i32;
+        let crumb_width = ((width - sidebar - margin * 2) / trail_count).min(unit(159));
+        for (index, control) in self.breadcrumbs.iter().enumerate() {
+            control.get().place(
+                sidebar + margin + index as i32 * crumb_width,
+                row,
+                crumb_width - unit(4),
+                line,
+            );
+        }
+        let naming = self.name_action.borrow().is_some();
         if naming {
-            self.name
-                .get()
-                .place(margin, row, width - 2 * button - 4 * margin, line);
+            self.name.get().place(
+                sidebar + margin,
+                row * 2,
+                width - sidebar - 2 * button - 4 * margin,
+                line,
+            );
             self.apply
                 .get()
-                .place(width - 2 * button - 2 * margin, row, button, line);
+                .place(width - 2 * button - 2 * margin, row * 2, button, line);
             self.cancel
                 .get()
-                .place(width - button - margin, row, button, line);
+                .place(width - button - margin, row * 2, button, line);
         }
-        let top = if naming { row * 2 } else { row };
-        self.list.get().place(0, top, width, height - top - line);
-        self.status
+        let top = if naming { row * 3 } else { row * 2 };
+        for (index, control) in self.sidebar.iter().enumerate() {
+            control.get().place(
+                margin,
+                row + index as i32 * (line + unit(5)),
+                sidebar - margin * 2,
+                line,
+            );
+        }
+        self.list.get().place(
+            sidebar,
+            top,
+            width - sidebar - details - margin,
+            height - top - line,
+        );
+        self.detail
             .get()
-            .place(margin, height - line + margin / 2, width - margin * 2, line);
+            .place(width - details, top, details - margin, height - top - line);
+        self.status.get().place(
+            sidebar + margin,
+            height - line + margin / 2,
+            width - sidebar - margin * 2,
+            line,
+        );
         // SAFETY: Sends scalar column indices and widths to the UI-owned list view.
         unsafe {
             SendMessageW(
                 self.list.get().raw(),
                 LVM_SETCOLUMNWIDTH,
                 0,
-                (width - unit(260)).max(unit(180)) as isize,
+                (width - sidebar - details - unit(245)).max(unit(155)) as isize,
             )
         };
+    }
+
+    fn set_breadcrumbs(&self, window: Window, folder: &Path) {
+        let mut trail: Vec<_> = folder
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+            .take(self.breadcrumbs.len())
+            .map(Path::to_owned)
+            .collect();
+        trail.reverse();
+        for (index, control) in self.breadcrumbs.iter().enumerate() {
+            if let Some(path) = trail.get(index) {
+                let mut label = path.file_name().unwrap_or(path.as_os_str()).to_os_string();
+                if index + 1 < trail.len() {
+                    label.push("  ›");
+                }
+                control.get().set_text(label);
+                control.get().show(true);
+            } else {
+                control.get().show(false);
+            }
+        }
+        *self.trail.borrow_mut() = trail;
+        self.layout(window);
+    }
+
+    fn set_list_colors(&self) {
+        let colors = palette();
+        // SAFETY: List color messages accept integer COLORREF values.
+        unsafe {
+            let list = self.list.get().raw();
+            SendMessageW(list, LVM_SETBKCOLOR, 0, colors.canvas as isize);
+            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, colors.canvas as isize);
+            SendMessageW(list, LVM_SETTEXTCOLOR, 0, colors.text as isize);
+        }
+    }
+
+    fn toggle_preview(&self, window: Window) {
+        if self.detail_open.replace(!self.detail_open.get()) {
+            self.detail.get().show(false);
+            self.preview_job.borrow_mut().take();
+        } else {
+            self.detail.get().show(true);
+            if let Some((path, _)) = self.selected() {
+                self.detail.get().set_text("Reading preview...");
+                match Job::start(window, move || preview(&path)) {
+                    Ok(job) => *self.preview_job.borrow_mut() = Some(job),
+                    Err(error) => self.detail.get().set_text(error.to_string()),
+                }
+            } else {
+                self.detail
+                    .get()
+                    .set_text("Select a file, then open Preview again.");
+            }
+        }
+        self.layout(window);
     }
 
     fn set_name(&self, window: Window, action: Option<NameAction>, value: OsString) {
@@ -307,6 +467,15 @@ impl Browser {
     }
 
     fn finish(&self, window: Window) {
+        let preview = self.preview_job.borrow().as_ref().and_then(Job::poll);
+        if let Some(preview) = preview {
+            self.preview_job.borrow_mut().take();
+            self.detail.get().set_text(
+                preview
+                    .and_then(|result| result)
+                    .unwrap_or_else(|error| format!("Preview unavailable.\r\n\r\n{error}")),
+            );
+        }
         let operation = self.operation.borrow().as_ref().and_then(Job::poll);
         if let Some(operation) = operation {
             self.operation.borrow_mut().take();
@@ -338,6 +507,10 @@ impl Browser {
         match navigation.and_then(|result| result) {
             Ok(listing) => {
                 self.address.get().set_text(&listing.folder);
+                self.set_breadcrumbs(window, &listing.folder);
+                if self.detail_open.get() {
+                    self.toggle_preview(window);
+                }
                 self.history
                     .borrow_mut()
                     .landed(listing.folder, listing.route);
@@ -442,6 +615,15 @@ impl Browser {
         }
         let current = self.history.borrow().current.clone();
         let path = match id {
+            PLACES..=44 => self.locations.borrow()[usize::from(id - PLACES)]
+                .clone()
+                .map(|path| (path, Route::Visit)),
+            CRUMBS..=54 => self
+                .trail
+                .borrow()
+                .get(usize::from(id - CRUMBS))
+                .cloned()
+                .map(|path| (path, Route::Visit)),
             BACK => self
                 .history
                 .borrow()
@@ -477,8 +659,12 @@ impl Browser {
         match (id, self.selected()) {
             (OPEN, Some((path, true))) => self.navigate(window, path, Route::Visit),
             (OPEN, Some((path, false))) => {
-                self.start_operation(window, Operation::Open(path), false, false)
+                self.start_operation(window, Operation::Open(path, false), false, false)
             }
+            (OPEN_WITH, Some((path, false))) => {
+                self.start_operation(window, Operation::Open(path, true), false, false)
+            }
+            (PREVIEW, _) => self.toggle_preview(window),
             (NEW_FOLDER, _) if !current.as_os_str().is_empty() => {
                 self.set_name(window, Some(NameAction::Create), "New folder".into());
             }
@@ -603,6 +789,7 @@ impl App for Browser {
                             "&File",
                             &[
                                 (OPEN, "&Open\tEnter"),
+                                (OPEN_WITH, "Open &with..."),
                                 (NEW_FOLDER, "New &Folder\tCtrl+Shift+N"),
                                 (RENAME, "&Rename\tF2"),
                                 (RECYCLE, "Send to Recycle &Bin\tDelete"),
@@ -618,7 +805,13 @@ impl App for Browser {
                                 (PASTE, "&Paste\tCtrl+V"),
                             ],
                         ),
-                        ("&View", &[(REFRESH, "&Refresh\tF5")]),
+                        (
+                            "&View",
+                            &[
+                                (REFRESH, "&Refresh\tF5"),
+                                (PREVIEW, "&Preview selected file"),
+                            ],
+                        ),
                     ],
                 );
                 self.back
@@ -653,6 +846,27 @@ impl App for Browser {
                     WS_EX_CLIENTEDGE,
                 ));
                 self.status.set(window.child("STATIC", "", 0, 0, 0));
+                *self.locations.borrow_mut() = places();
+                for (index, (button, label)) in self.sidebar.iter().zip(PLACE_NAMES).enumerate() {
+                    let control =
+                        window.child("BUTTON", label, PLACES + index as u16, WS_TABSTOP, 0);
+                    control.enable(self.locations.borrow()[index].is_some());
+                    button.set(control);
+                }
+                for (index, button) in self.breadcrumbs.iter().enumerate() {
+                    let control = window.child("BUTTON", "", CRUMBS + index as u16, WS_TABSTOP, 0);
+                    control.show(false);
+                    button.set(control);
+                }
+                self.detail.set(window.child(
+                    "EDIT",
+                    "",
+                    105,
+                    WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    WS_EX_CLIENTEDGE,
+                ));
+                self.detail.get().show(false);
+                self.set_list_colors();
                 // SAFETY: Column descriptions and strings are live for synchronous insertion.
                 unsafe {
                     let list = self.list.get().raw();
@@ -699,6 +913,7 @@ impl App for Browser {
                 }
             }
             WM_SIZE => self.layout(window),
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => self.set_list_colors(),
             WM_COMMAND if high(w) == 0 => self.command(window, low(w)),
             WM_WORK => self.finish(window),
             WM_NOTIFY => return self.notify(window, l),

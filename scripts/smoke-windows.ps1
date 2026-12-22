@@ -2,7 +2,8 @@ param(
     [string]$BuildDirectory = 'target/x86_64-pc-windows-msvc/release',
     [string]$PackageDirectory = 'dist',
     [switch]$AllowMissingAudioOutput,
-    [switch]$SetupOnly
+    [switch]$SetupOnly,
+    [switch]$AppearanceOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,37 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class FeatherWindow {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellRequest {
+        public int size, mask;
+        public IntPtr owner;
+        public string verb, file, parameters, directory;
+        public int show;
+        public IntPtr instance, idList;
+        public string className;
+        public IntPtr keyClass;
+        public uint hotKey;
+        public IntPtr icon, process;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ShellExecuteEx(ref ShellRequest request);
+    [DllImport("kernel32.dll")] private static extern uint GetProcessId(IntPtr handle);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    public static int OpenRegistered(string path, string className, string verb) {
+        ShellRequest request = new ShellRequest {
+            size = Marshal.SizeOf(typeof(ShellRequest)),
+            mask = 0x40 | 0x100 | 0x400 | (className == null ? 0 : 1),
+            file = path, verb = verb, show = 1, className = className
+        };
+        if (!ShellExecuteEx(ref request))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try { return (int)GetProcessId(request.process); }
+        finally { if (request.process != IntPtr.Zero) CloseHandle(request.process); }
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     private delegate bool EnumProc(IntPtr window, IntPtr param);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr param);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
@@ -79,11 +111,19 @@ function Command([IntPtr]$Window, [int]$Id) {
     }
 }
 
-function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check, [switch]$Measure) {
+function Invoke-Smoke([string]$Exe, [string]$Path, [scriptblock]$Check, [switch]$Measure, [string]$ShellClass, [string]$ShellVerb) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $start = @{ FilePath = $Exe; PassThru = $true }
     if ($Path) { $start.ArgumentList = ('"' + $Path + '"') }
-    $process = Start-Process @start
+    if ($ShellClass -or $ShellVerb) {
+        $class = if ($ShellClass) { $ShellClass } else { $null }
+        $verb = if ($ShellVerb) { $ShellVerb } else { 'open' }
+        $pidFound = [FeatherWindow]::OpenRegistered($Path, $class, $verb)
+        if ($pidFound -le 0) { throw "Windows did not return a process for $Path." }
+        $process = [Diagnostics.Process]::GetProcessById($pidFound)
+    } else {
+        $process = Start-Process @start
+    }
     try {
         $window = Wait-For "$([IO.Path]::GetFileName($Exe)) window" {
             if ($process.HasExited) { throw "The process exited with code $($process.ExitCode)." }
@@ -126,13 +166,62 @@ function Check-Error([IntPtr]$Window, [Diagnostics.Process]$Process) {
     Command $dialog 1
 }
 
+if ($AppearanceOnly) {
+    $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
+    $samples = (New-Item -ItemType Directory -Force -Path 'target/appearance').FullName
+    $theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    if (-not (Test-Path $theme)) { New-Item -Path $theme -Force | Out-Null }
+    $original = (Get-Item -LiteralPath $theme).GetValue('AppsUseLightTheme', $null)
+    try {
+        foreach ($mode in @('Light', 'Dark')) {
+            Set-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme -Type DWord -Value ([int]($mode -eq 'Light'))
+            foreach ($exe in @('feather-text.exe', 'feather-image.exe', 'feather-files.exe', 'feather-media.exe', 'Feather-Setup.exe')) {
+                Invoke-Smoke (Join-Path $package $exe) -Check {
+                    param($window)
+                    $rect = [FeatherWindow+Rect]::new()
+                    if (-not [FeatherWindow]::GetWindowRect($window, [ref]$rect)) { throw 'Could not query the window rectangle.' }
+                    $dpi = [FeatherWindow]::GetDpiForWindow($window)
+                    Write-Host "$mode $exe at $dpi DPI"
+                    $bitmap = [Drawing.Bitmap]::new($rect.Right - $rect.Left, $rect.Bottom - $rect.Top)
+                    try {
+                        $drawing = [Drawing.Graphics]::FromImage($bitmap)
+                        try {
+                            $dc = $drawing.GetHdc()
+                            try { $captured = [FeatherWindow]::PrintWindow($window, $dc, 2) }
+                            finally { $drawing.ReleaseHdc($dc) }
+                        } finally { $drawing.Dispose() }
+                        if ($captured) {
+                            $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+                            $bitmap.Save((Join-Path $samples "$name-$mode.png"), [Drawing.Imaging.ImageFormat]::Png)
+                        }
+                    } finally { $bitmap.Dispose() }
+                }
+            }
+        }
+    } finally {
+        if ($null -eq $original) { Remove-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme }
+        else { Set-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme -Type DWord -Value $original }
+    }
+    return
+}
+
+function Registered-Value([string]$Key, [string]$Name) {
+    $item = Get-Item -LiteralPath "Registry::HKEY_CURRENT_USER\$Key" -ErrorAction SilentlyContinue
+    if ($item) {
+        try { return $item.GetValue($Name, $null) }
+        finally { $item.Dispose() }
+    }
+    return $null
+}
+
 if ($SetupOnly) {
     $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
     $programs = [Environment]::GetFolderPath('Programs')
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     $install = Join-Path $local 'Programs/Feather'
     $menu = Join-Path $programs 'Feather'
-    if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $menu)) {
+    $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Feather'
+    if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $menu) -or (Test-Path -LiteralPath $desktop)) {
         throw 'Setup smoke tests require a Windows account without an existing Feather installation.'
     }
 
@@ -141,6 +230,9 @@ if ($SetupOnly) {
     try {
         $exe = Join-Path $isolated 'Feather-Setup.exe'
         Copy-Item -LiteralPath "$package/Feather-Setup.exe" -Destination $exe
+        $choice = 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.txt\UserChoice'
+        $defaultBefore = Registered-Value $choice 'ProgId'
+        $hashBefore = Registered-Value $choice 'Hash'
         Invoke-Smoke $exe -Check {
             param($window, $process)
             $status = [FeatherWindow]::GetDlgItem($window, 13)
@@ -159,8 +251,59 @@ if ($SetupOnly) {
                 if ((Get-FileHash -LiteralPath $installed).Hash -ne $expected) {
                     throw "Installer payload differs for $filename."
                 }
-                $shortcut = $wsh.CreateShortcut((Join-Path $menu "Feather $app.lnk"))
-                if ($shortcut.TargetPath -ne $installed) { throw "Shortcut target differs for Feather $app." }
+                foreach ($folder in @($menu, $desktop)) {
+                    $link = Join-Path $folder "Feather $app.lnk"
+                    if (-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw "Missing $link." }
+                    $shortcut = $wsh.CreateShortcut($link)
+                    if ($shortcut.TargetPath -ne $installed) { throw "Shortcut target differs for Feather $app." }
+                }
+            }
+
+            $associations = @(
+                @('Text', '.txt', 'Feather.Text.Document'),
+                @('Image', '.png', 'Feather.Image.Picture'),
+                @('Media', '.mp4', 'Feather.Media.File')
+            )
+            foreach ($row in $associations) {
+                $app, $extension, $id = $row
+                $capability = "Software\Feather\$app\Capabilities"
+                if ((Registered-Value 'Software\RegisteredApplications' "Feather $app") -ne $capability -or
+                    (Registered-Value "$capability\FileAssociations" $extension) -ne $id -or
+                    $null -eq (Registered-Value "Software\Classes\$extension\OpenWithProgids" $id)) {
+                    throw "Missing Windows registration for Feather $app."
+                }
+                $target = Join-Path $install "feather-$($app.ToLowerInvariant()).exe"
+                $expectedCommand = ('"' + $target + '" "%1"')
+                if ((Registered-Value "Software\Classes\$id\shell\open\command" '') -cne $expectedCommand) {
+                    throw "Incorrect registered command for Feather $app."
+                }
+            }
+            $folderCommand = ('"' + (Join-Path $install 'feather-files.exe') + '"')
+            foreach ($location in @(@('Directory', '%1'), @('Directory\Background', '%V'))) {
+                $class, $argument = $location
+                if ((Registered-Value "Software\Classes\$class\shell\Feather.OpenFolder\command" '') -cne "$folderCommand `"$argument`"") {
+                    throw "Incorrect folder context menu registration for $class."
+                }
+            }
+            $file = Join-Path $isolated 'café sample.txt'
+            [IO.File]::WriteAllText($file, 'Opened through the Windows shell.')
+            Invoke-Smoke 'feather-text.exe' $file -ShellClass 'Feather.Text.Document' -Check {
+                param($opened)
+                Wait-For 'registered Text shell launch' {
+                    [FeatherWindow]::Text([FeatherWindow]::GetDlgItem($opened, 100)) -eq 'Opened through the Windows shell.'
+                } | Out-Null
+            }
+
+            # Reinstall over the managed directories and check that registration remains stable.
+            Command $window 10
+            Wait-For 'Setup upgrade' {
+                $message = [FeatherWindow]::Text($status)
+                if ($message -like 'Setup could not*') { throw $message }
+                $message -like 'Installed the selected apps*' -and
+                    @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk').Count -eq 4
+            } | Out-Null
+            if ((Registered-Value $choice 'ProgId') -ne $defaultBefore -or (Registered-Value $choice 'Hash') -ne $hashBefore) {
+                throw 'Installing or upgrading changed the previous Windows default.'
             }
 
             # Reject removal of an installation directory with a user-created file.
@@ -188,10 +331,21 @@ if ($SetupOnly) {
             Command $confirm 6
             Wait-For 'Setup to remove only its apps and shortcuts' {
                 [FeatherWindow]::Text($status) -like 'The Feather installation and its Start menu shortcuts were removed.*' -and
-                    -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $menu)
+                    -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $menu) -and -not (Test-Path -LiteralPath $desktop)
             } | Out-Null
+            foreach ($row in $associations) {
+                $app, $extension, $id = $row
+                if ($null -ne (Registered-Value 'Software\RegisteredApplications' "Feather $app") -or
+                    $null -ne (Registered-Value "Software\Classes\$extension\OpenWithProgids" $id)) {
+                    throw "Setup left a Windows association for Feather $app."
+                }
+            }
+            if ($null -ne (Registered-Value 'Software\Classes\Directory\shell\Feather.OpenFolder\command' '') -or
+                $null -ne (Registered-Value 'Software\Classes\Directory\Background\shell\Feather.OpenFolder\command' '')) {
+                throw 'Setup left a folder context-menu command.'
+            }
         }
-        'Offline Setup installed all four exact executables, created the expected Start menu shortcuts, preserved an unrelated file, and uninstalled its files.'
+        'Offline Setup installed all four exact executables, verified Shell launch, created Start menu and desktop shortcuts, upgraded, preserved defaults and an unrelated file, and uninstalled its registrations.'
     } finally {
         Remove-Item -LiteralPath $isolated -Recurse -Force
     }

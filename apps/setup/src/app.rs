@@ -1,4 +1,4 @@
-use crate::install::{self, COMPONENTS};
+use crate::install::{self, Options, COMPONENTS};
 use feather_native::*;
 use std::cell::{Cell, RefCell};
 
@@ -6,6 +6,7 @@ const INSTALL: u16 = 10;
 const UNINSTALL: u16 = 11;
 const CLOSE: u16 = 12;
 const STATUS: u16 = 13;
+const SETTINGS: u16 = 14;
 
 type SetupJob = Job<Result<String, String>>;
 
@@ -13,6 +14,9 @@ type SetupJob = Job<Result<String, String>>;
 struct Setup {
     heading: Cell<Window>,
     checks: [Cell<Window>; 4],
+    desktop: Cell<Window>,
+    explorer: Cell<Window>,
+    settings: Cell<Window>,
     install: Cell<Window>,
     uninstall: Cell<Window>,
     close: Cell<Window>,
@@ -25,12 +29,15 @@ impl Setup {
         for check in &self.checks {
             check.get().enable(!busy);
         }
+        for control in [&self.desktop, &self.explorer, &self.settings] {
+            control.get().enable(!busy);
+        }
         self.install.get().enable(!busy);
         self.uninstall.get().enable(!busy);
         self.close.get().enable(!busy);
     }
 
-    fn begin(&self, window: Window, selected: Option<[bool; 4]>) {
+    fn begin(&self, window: Window, selected: Option<Options>) {
         if self.job.borrow().is_some() {
             return;
         }
@@ -56,9 +63,18 @@ impl Setup {
                 .place(margin, scale(56 + 26 * index as i32), width, scale(24));
         }
         let buttons = rect.bottom - margin - scale(28);
+        self.desktop
+            .get()
+            .place(margin, scale(170), width, scale(24));
+        self.explorer
+            .get()
+            .place(margin, scale(200), width, scale(24));
         self.status
             .get()
-            .place(margin, scale(166), width, buttons - scale(174));
+            .place(margin, scale(236), width, buttons - scale(244));
+        self.settings
+            .get()
+            .place(margin + scale(216), buttons, scale(146), scale(28));
         self.install
             .get()
             .place(margin, buttons, scale(100), scale(28));
@@ -90,6 +106,14 @@ impl App for Setup {
                 self.uninstall.set(window.child("BUTTON", "Uninstall...", UNINSTALL, WS_TABSTOP, 0));
                 self.close.set(window.child("BUTTON", "Close", CLOSE, WS_TABSTOP, 0));
                 self.status.set(window.child("STATIC", "Setup adds the selected apps to your Start menu.", STATUS, 0, 0));
+                self.desktop.set(window.child("BUTTON", "Create desktop shortcuts", 30, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
+                self.explorer.set(window.child("BUTTON", "Add Windows Explorer integration", 31, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
+                self.settings.set(window.child("BUTTON", "Default apps settings", SETTINGS, WS_TABSTOP, 0));
+                // SAFETY: These synchronous checkbox messages use scalar arguments.
+                unsafe {
+                    SendMessageW(self.desktop.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
+                    SendMessageW(self.explorer.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
+                }
                 self.layout(window);
             }
             WM_SIZE => self.layout(window),
@@ -99,7 +123,12 @@ impl App for Setup {
                         // SAFETY: BM_GETCHECK takes no pointer arguments on this child button.
                         unsafe { SendMessageW(self.checks[index].get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
                     });
-                    if selected.contains(&true) { self.begin(window, Some(selected)); }
+                    if selected.contains(&true) { // SAFETY: The two checkbox messages carry scalar arguments only.
+                        let (desktop, explorer) = unsafe {
+                            (SendMessageW(self.desktop.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize,
+                             SendMessageW(self.explorer.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
+                        };
+                        self.begin(window, Some(Options { apps: selected, desktop, explorer })); }
                     else { window.error("Select at least one Feather app to install."); }
                 }
                 UNINSTALL if self.job.borrow().is_none() => {
@@ -108,6 +137,7 @@ impl App for Setup {
                         self.begin(window, None);
                     }
                 }
+                SETTINGS => default_apps(window, None),
                 CLOSE => window.close(),
                 _ => {}
             },
@@ -136,7 +166,7 @@ pub fn run() {
     feather_native::run(
         concat!("Feather Setup v", env!("CARGO_PKG_VERSION")),
         550,
-        365,
+        435,
         Setup::default(),
     );
 }

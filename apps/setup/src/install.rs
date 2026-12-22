@@ -16,8 +16,8 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink,
-    KF_FLAG_CREATE,
+    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath,
+    ShellLink, KF_FLAG_CREATE,
 };
 
 const MARKER: &str = ".feather-setup";
@@ -48,11 +48,16 @@ pub const COMPONENTS: [Component; 4] = [
     component!("Feather Media", "feather-media"),
 ];
 
-pub fn apply(selection: Option<[bool; 4]>) -> Result<String, String> {
+pub struct Options {
+    pub apps: [bool; 4],
+    pub desktop: bool,
+    pub explorer: bool,
+}
+pub fn apply(selection: Option<Options>) -> Result<String, String> {
     apply_inner(selection).map_err(|error| error.to_string())
 }
 
-fn apply_inner(selection: Option<[bool; 4]>) -> io::Result<String> {
+fn apply_inner(selection: Option<Options>) -> io::Result<String> {
     let _apartment = Apartment::new()?;
     let install_parent = known_folder(&FOLDERID_LocalAppData)?.join("Programs");
     let menu_parent = known_folder(&FOLDERID_Programs)?;
@@ -67,10 +72,25 @@ fn apply_inner(selection: Option<[bool; 4]>) -> io::Result<String> {
 
     let mut binaries = ManagedDirectory::new(&install_parent, Content::Executables)?;
     let mut shortcuts = ManagedDirectory::new(&menu_parent, Content::Shortcuts)?;
-    if let Some(selected) = selection {
+    let desktop = known_folder(&FOLDERID_Desktop)?;
+    let desktop_enabled = selection.as_ref().is_some_and(|options| options.desktop);
+    // Inspect an existing desktop folder only if installing shortcuts there or it carries
+    // Feather's marker. An unrelated folder with this name does not prevent uninstall.
+    let mut desktop_shortcuts = if desktop_enabled || desktop.join("Feather").join(MARKER).is_file()
+    {
+        Some(ManagedDirectory::new(&desktop, Content::Shortcuts)?)
+    } else {
+        None
+    };
+    if let Some(options) = &selection {
         binaries.prepare()?;
         shortcuts.prepare()?;
-        for (component, selected) in COMPONENTS.iter().zip(selected) {
+        if desktop_enabled {
+            if let Some(directory) = &desktop_shortcuts {
+                directory.prepare()?;
+            }
+        }
+        for (component, selected) in COMPONENTS.iter().zip(options.apps) {
             if selected {
                 let staged_file = binaries.stage.join(component.exe);
                 let mut file = OpenOptions::new()
@@ -79,39 +99,68 @@ fn apply_inner(selection: Option<[bool; 4]>) -> io::Result<String> {
                     .open(staged_file)?;
                 file.write_all(component.bytes)?;
                 file.sync_all()?;
+                let executable = binaries.live.join(component.exe);
                 create_shortcut(
                     &shortcuts.stage.join(component.shortcut),
-                    &binaries.live.join(component.exe),
+                    &executable,
                     &binaries.live,
                 )?;
+                if desktop_enabled {
+                    if let Some(directory) = &desktop_shortcuts {
+                        create_shortcut(
+                            &directory.stage.join(component.shortcut),
+                            &executable,
+                            &binaries.live,
+                        )?;
+                    }
+                }
             }
         }
     }
 
-    if let Err(error) = binaries
-        .replace(selection.is_some())
-        .and_then(|()| shortcuts.replace(selection.is_some()))
-    {
+    let registrations = selection
+        .as_ref()
+        .filter(|options| options.explorer)
+        .map_or([false; 4], |options| options.apps);
+    let operation = (|| {
+        binaries.replace(selection.is_some())?;
+        shortcuts.replace(selection.is_some())?;
+        if let Some(directory) = &mut desktop_shortcuts {
+            directory.replace(desktop_enabled)?;
+        }
+        crate::registration::apply(&binaries.live, registrations)
+    })();
+    if let Err(error) = operation {
+        let desktop_restore = desktop_shortcuts
+            .as_mut()
+            .map_or(Ok(()), ManagedDirectory::restore);
         let shortcut_restore = shortcuts.restore();
         let binary_restore = binaries.restore();
-        return match (shortcut_restore, binary_restore) {
-            (Ok(()), Ok(())) => Err(error),
-            (shortcuts_error, binaries_error) => Err(io::Error::other(format!(
+        return match (shortcut_restore, binary_restore, desktop_restore) {
+            (Ok(()), Ok(()), Ok(())) => Err(error),
+            (shortcuts_error, binaries_error, desktop_error) => Err(io::Error::other(format!(
                 "{error}\n\nSetup could not restore all previous files. Check {} and {}.\n\n{}",
                 binaries.backup.display(),
                 shortcuts.backup.display(),
-                [shortcuts_error.err(), binaries_error.err()]
-                    .into_iter()
-                    .flatten()
-                    .map(|error| error.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                [
+                    shortcuts_error.err(),
+                    binaries_error.err(),
+                    desktop_error.err()
+                ]
+                .into_iter()
+                .flatten()
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
             ))),
         };
     }
 
     let binary_cleanup = binaries.clean_backup();
     let shortcut_cleanup = shortcuts.clean_backup();
+    let desktop_cleanup = desktop_shortcuts
+        .as_mut()
+        .map_or(Ok(()), ManagedDirectory::clean_backup);
     let message = if selection.is_some() {
         format!(
             "Installed the selected apps in {}.",
@@ -120,8 +169,8 @@ fn apply_inner(selection: Option<[bool; 4]>) -> io::Result<String> {
     } else {
         "The Feather installation and its Start menu shortcuts were removed.".into()
     };
-    match (binary_cleanup, shortcut_cleanup) {
-        (Ok(()), Ok(())) => Ok(message),
+    match (binary_cleanup, shortcut_cleanup, desktop_cleanup) {
+        (Ok(()), Ok(()), Ok(())) => Ok(message),
         _ => Ok(format!(
             "{message}\n\nSome old files remain in {} or {}.",
             binaries.backup.display(),
