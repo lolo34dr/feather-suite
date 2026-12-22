@@ -2,7 +2,7 @@ use feather_native::*;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows::core::{Interface, PCWSTR};
@@ -60,6 +60,43 @@ fn supported(path: &Path) -> bool {
         })
 }
 
+// The built-in ICO codec does not recognize every PNG-compressed icon. Read the chosen
+// directory entry within the original size limit and let WIC decode its embedded PNG.
+fn png_icon(path: &Path, index: u32, length: u64) -> io::Result<Option<(Vec<u8>, u32)>> {
+    let mut file = fs::File::open(path)?;
+    let mut header = [0; 6];
+    if length < 6 {
+        return Ok(None);
+    }
+    file.read_exact(&mut header)?;
+    if header[..4] != [0, 0, 1, 0] {
+        return Ok(None);
+    }
+    let frames = u32::from(u16::from_le_bytes([header[4], header[5]]));
+    let end_directory = 6 + u64::from(frames) * 16;
+    if index >= frames || end_directory > length {
+        return Err(io::Error::other("The icon directory is invalid."));
+    }
+    file.seek(SeekFrom::Start(6 + u64::from(index) * 16))?;
+    let mut entry = [0; 16];
+    file.read_exact(&mut entry)?;
+    let count = u64::from(u32::from_le_bytes(entry[8..12].try_into().unwrap()));
+    let start = u64::from(u32::from_le_bytes(entry[12..16].try_into().unwrap()));
+    if start < end_directory || start + count > length || count < 8 {
+        return Err(io::Error::other("The selected icon image is incomplete."));
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut signature = [0; 8];
+    file.read_exact(&mut signature)?;
+    if signature != *b"\x89PNG\r\n\x1a\n" {
+        return Ok(None);
+    }
+    let mut bytes = vec![0; count as usize];
+    bytes[..8].copy_from_slice(&signature);
+    file.read_exact(&mut bytes[8..])?;
+    Ok(Some((bytes, frames)))
+}
+
 fn open(path: PathBuf) -> Result<Picture, String> {
     decode(path, 0, 0)
 }
@@ -71,6 +108,7 @@ fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
         return Err("Choose a regular image file no larger than 128 MiB.".into());
     }
 
+    let embedded = png_icon(&path, index, metadata.len()).map_err(|error| error.to_string())?;
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -92,15 +130,26 @@ fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|error| format!("Windows Imaging Component is unavailable.\n\n{error}"))?;
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wide(&path).as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .map_err(decode_error)?;
-        let container = decoder.GetContainerFormat().map_err(decode_error)?;
+        let (decoder, container, frames, frame_index) = if let Some((bytes, frames)) = &embedded {
+            let stream = factory.CreateStream().map_err(decode_error)?;
+            stream.InitializeFromMemory(bytes).map_err(decode_error)?;
+            let decoder = factory
+                .CreateDecoderFromStream(&stream, null(), WICDecodeMetadataCacheOnDemand)
+                .map_err(decode_error)?;
+            (decoder, GUID_ContainerFormatIco, *frames, 0)
+        } else {
+            let decoder = factory
+                .CreateDecoderFromFilename(
+                    PCWSTR(wide(&path).as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .map_err(decode_error)?;
+            let container = decoder.GetContainerFormat().map_err(decode_error)?;
+            let frames = decoder.GetFrameCount().map_err(decode_error)?;
+            (decoder, container, frames, index)
+        };
         let format = [
             (GUID_ContainerFormatJpeg, "JPEG"),
             (GUID_ContainerFormatPng, "PNG"),
@@ -116,8 +165,7 @@ fn decode(path: PathBuf, index: u32, rotation: u32) -> Result<Picture, String> {
         .into_iter()
         .find(|(format, _)| *format == container)
         .map_or("Windows image codec", |(_, label)| label);
-        let frames = decoder.GetFrameCount().map_err(decode_error)?;
-        let frame = decoder.GetFrame(index).map_err(decode_error)?;
+        let frame = decoder.GetFrame(frame_index).map_err(decode_error)?;
         let source: IWICBitmapSource = if rotation == 0 {
             frame.cast().map_err(decode_error)?
         } else {

@@ -220,8 +220,9 @@ if ($SetupOnly) {
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     $install = Join-Path $local 'Programs/Feather'
     $menu = Join-Path $programs 'Feather'
-    $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Feather'
-    if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $menu) -or (Test-Path -LiteralPath $desktop)) {
+    $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+    $desktopLinks = @(@('Text', 'Image', 'Files', 'Media') | ForEach-Object { Join-Path $desktop "Feather $_.lnk" })
+    if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $menu) -or @($desktopLinks | Where-Object { Test-Path -LiteralPath $_ }).Count -ne 0) {
         throw 'Setup smoke tests require a Windows account without an existing Feather installation.'
     }
 
@@ -285,6 +286,14 @@ if ($SetupOnly) {
                     throw "Incorrect folder context menu registration for $class."
                 }
             }
+            $folderPath = Join-Path $isolated 'café folder'
+            New-Item -ItemType Directory -Path $folderPath | Out-Null
+            Invoke-Smoke 'feather-files.exe' $folderPath -ShellVerb 'Feather.OpenFolder' -Check {
+                param($opened)
+                Wait-For 'registered folder shell verb' {
+                    [FeatherWindow]::Text([FeatherWindow]::GetDlgItem($opened, 101)) -ceq $folderPath
+                } | Out-Null
+            }
             $file = Join-Path $isolated 'café sample.txt'
             [IO.File]::WriteAllText($file, 'Opened through the Windows shell.')
             Invoke-Smoke 'feather-text.exe' $file -ShellClass 'Feather.Text.Document' -Check {
@@ -295,12 +304,15 @@ if ($SetupOnly) {
             }
 
             # Reinstall over the managed directories and check that registration remains stable.
+            $upgradedExe = Join-Path $install 'feather-text.exe'
+            [IO.File]::SetLastWriteTimeUtc($upgradedExe, [DateTime]::new(2000, 1, 1))
             Command $window 10
             Wait-For 'Setup upgrade' {
                 $message = [FeatherWindow]::Text($status)
                 if ($message -like 'Setup could not*') { throw $message }
                 $message -like 'Installed the selected apps*' -and
-                    @(Get-ChildItem -LiteralPath $desktop -Filter '*.lnk').Count -eq 4
+                    [IO.File]::GetLastWriteTimeUtc($upgradedExe).Year -gt 2000 -and
+                    @($desktopLinks | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 4
             } | Out-Null
             if ((Registered-Value $choice 'ProgId') -ne $defaultBefore -or (Registered-Value $choice 'Hash') -ne $hashBefore) {
                 throw 'Installing or upgrading changed the previous Windows default.'
@@ -331,7 +343,7 @@ if ($SetupOnly) {
             Command $confirm 6
             Wait-For 'Setup to remove only its apps and shortcuts' {
                 [FeatherWindow]::Text($status) -like 'The Feather installation and its Start menu shortcuts were removed.*' -and
-                    -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $menu) -and -not (Test-Path -LiteralPath $desktop)
+                    -not (Test-Path -LiteralPath $install) -and -not (Test-Path -LiteralPath $menu) -and @($desktopLinks | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0
             } | Out-Null
             foreach ($row in $associations) {
                 $app, $extension, $id = $row
@@ -383,7 +395,7 @@ try {
 
     $single = Join-Path $root 'Portable apps'
     foreach ($app in @('feather-text', 'feather-image', 'feather-files', 'feather-media')) {
-        Expand-Archive -LiteralPath "$packages/$app-windows-x64.zip" -DestinationPath $single
+        Expand-Archive -LiteralPath "$packages/$app-windows-x64.zip" -DestinationPath (Join-Path $single $app)
     }
 
     $os = Get-CimInstance Win32_OperatingSystem
@@ -407,9 +419,13 @@ try {
     }
 
     foreach ($directory in @($build, $single)) {
+        $exes = @{}
+        foreach ($app in @('feather-text', 'feather-image', 'feather-files', 'feather-media')) {
+            $exes[$app] = if ($directory -eq $single) { "$directory/$app/$app.exe" } else { "$directory/$app.exe" }
+        }
         Write-Host "Smoking executables in $directory"
         [IO.File]::WriteAllText($text, "café`nsecond`n", [Text.UTF8Encoding]::new($true))
-        Invoke-Smoke "$directory/feather-text.exe" $text {
+        Invoke-Smoke $exes['feather-text'] $text {
             param($window)
             $edit = [FeatherWindow]::GetDlgItem($window, 100)
             Wait-For 'decoded text and document title' {
@@ -425,19 +441,19 @@ try {
                     [FeatherWindow]::Text($window) -ceq 'café notes.txt - Feather Text'
             } | Out-Null
         }
-        Invoke-Smoke "$directory/feather-text.exe" "$fixtures/missing.txt" ${function:Check-Error}
+        Invoke-Smoke $exes['feather-text'] "$fixtures/missing.txt" ${function:Check-Error}
 
         foreach ($image in $images) {
-            Invoke-Smoke "$directory/feather-image.exe" $image {
+            Invoke-Smoke $exes['feather-image'] $image {
                 param($window)
                 Wait-For 'decoded image title' {
                     [FeatherWindow]::Text($window) -ceq "$([IO.Path]::GetFileName($image)) - Feather Image"
                 } | Out-Null
             }
         }
-        Invoke-Smoke "$directory/feather-image.exe" $corrupt ${function:Check-Error}
+        Invoke-Smoke $exes['feather-image'] $corrupt ${function:Check-Error}
 
-        Invoke-Smoke "$directory/feather-files.exe" $fixtures {
+        Invoke-Smoke $exes['feather-files'] $fixtures {
             param($window)
             $address = [FeatherWindow]::GetDlgItem($window, 101)
             $list = [FeatherWindow]::GetDlgItem($window, 103)
@@ -457,10 +473,10 @@ try {
             } | Out-Null
         }
         Remove-Item -LiteralPath "$fixtures/café folder"
-        Invoke-Smoke "$directory/feather-files.exe" "$fixtures/missing folder" ${function:Check-Error}
+        Invoke-Smoke $exes['feather-files'] "$fixtures/missing folder" ${function:Check-Error}
 
         foreach ($media in @($silent, $mp3, $mp4)) {
-            Invoke-Smoke "$directory/feather-media.exe" $media {
+            Invoke-Smoke $exes['feather-media'] $media {
                 param($window, $process)
                 $play = [FeatherWindow]::GetDlgItem($window, 2)
                 $status = [FeatherWindow]::GetDlgItem($window, 12)
@@ -495,7 +511,7 @@ try {
                 } | Out-Null
             }
         }
-        Invoke-Smoke "$directory/feather-media.exe" $text ${function:Check-Error}
+        Invoke-Smoke $exes['feather-media'] $text ${function:Check-Error}
     }
     'Windows GUI smoke checks completed on local builds and all four extracted single-app ZIPs.'
 } finally {

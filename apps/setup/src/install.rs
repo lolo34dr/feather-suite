@@ -13,15 +13,16 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath,
-    ShellLink, KF_FLAG_CREATE,
+    ShellLink, KF_FLAG_CREATE, SLGP_RAWPATH,
 };
 
 const MARKER: &str = ".feather-setup";
 const MARKER_BYTES: &[u8] = b"lolo34dr/feather-suite offline setup v1\n";
+const LINK_OWNER: &str = "Installed by Feather Setup (lolo34dr/feather-suite)";
 
 pub struct Component {
     pub name: &'static str,
@@ -73,23 +74,14 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
     let mut binaries = ManagedDirectory::new(&install_parent, Content::Executables)?;
     let mut shortcuts = ManagedDirectory::new(&menu_parent, Content::Shortcuts)?;
     let desktop = known_folder(&FOLDERID_Desktop)?;
-    let desktop_enabled = selection.as_ref().is_some_and(|options| options.desktop);
-    // Inspect an existing desktop folder only if installing shortcuts there or it carries
-    // Feather's marker. An unrelated folder with this name does not prevent uninstall.
-    let mut desktop_shortcuts = if desktop_enabled || desktop.join("Feather").join(MARKER).is_file()
-    {
-        Some(ManagedDirectory::new(&desktop, Content::Shortcuts)?)
-    } else {
-        None
-    };
+    let desktop_selection = selection
+        .as_ref()
+        .filter(|options| options.desktop)
+        .map_or([false; 4], |options| options.apps);
+    let mut desktop_shortcuts = DesktopLinks::prepare(&desktop, &binaries.live, desktop_selection)?;
     if let Some(options) = &selection {
         binaries.prepare()?;
         shortcuts.prepare()?;
-        if desktop_enabled {
-            if let Some(directory) = &desktop_shortcuts {
-                directory.prepare()?;
-            }
-        }
         for (component, selected) in COMPONENTS.iter().zip(options.apps) {
             if selected {
                 let staged_file = binaries.stage.join(component.exe);
@@ -105,15 +97,6 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
                     &executable,
                     &binaries.live,
                 )?;
-                if desktop_enabled {
-                    if let Some(directory) = &desktop_shortcuts {
-                        create_shortcut(
-                            &directory.stage.join(component.shortcut),
-                            &executable,
-                            &binaries.live,
-                        )?;
-                    }
-                }
             }
         }
     }
@@ -126,14 +109,14 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
         binaries.replace(selection.is_some())?;
         shortcuts.replace(selection.is_some())?;
         if let Some(directory) = &mut desktop_shortcuts {
-            directory.replace(desktop_enabled)?;
+            directory.replace()?;
         }
         crate::registration::apply(&binaries.live, registrations)
     })();
     if let Err(error) = operation {
         let desktop_restore = desktop_shortcuts
             .as_mut()
-            .map_or(Ok(()), ManagedDirectory::restore);
+            .map_or(Ok(()), DesktopLinks::restore);
         let shortcut_restore = shortcuts.restore();
         let binary_restore = binaries.restore();
         return match (shortcut_restore, binary_restore, desktop_restore) {
@@ -160,7 +143,7 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
     let shortcut_cleanup = shortcuts.clean_backup();
     let desktop_cleanup = desktop_shortcuts
         .as_mut()
-        .map_or(Ok(()), ManagedDirectory::clean_backup);
+        .map_or(Ok(()), DesktopLinks::clean_backup);
     let message = if selection.is_some() {
         format!(
             "Installed the selected apps in {}.",
@@ -213,10 +196,203 @@ fn create_shortcut(shortcut: &Path, exe: &Path, working_dir: &Path) -> io::Resul
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(wide(exe).as_ptr()))?;
         link.SetWorkingDirectory(PCWSTR(wide(working_dir).as_ptr()))?;
+        link.SetDescription(PCWSTR(wide(LINK_OWNER).as_ptr()))?;
         link.cast::<IPersistFile>()?
             .Save(PCWSTR(wide(shortcut).as_ptr()), true)?;
     }
     Ok(())
+}
+
+fn reserve_work(parent: &Path) -> io::Result<PathBuf> {
+    for index in 0..100 {
+        let work = parent.join(format!(".feather-setup-{}-{index}", std::process::id()));
+        match fs::create_dir(&work) {
+            Ok(()) => return Ok(work),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "Could not reserve a temporary setup folder.",
+    ))
+}
+
+fn owned_shortcut(path: &Path, target: &Path) -> io::Result<Option<bool>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 =>
+        {
+            return Ok(Some(false))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let is_ours = || -> windows::core::Result<bool> {
+        // SAFETY: Load an existing shell link through COM without resolving or executing it.
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.cast::<IPersistFile>()?
+                .Load(PCWSTR(wide(path).as_ptr()), STGM_READ)?;
+            let mut description = [0; 256];
+            link.GetDescription(&mut description)?;
+            if !description.starts_with(&wide(LINK_OWNER)) {
+                return Ok(false);
+            }
+            let mut name = vec![0; 32768];
+            link.GetPath(&mut name, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+            let length = name.iter().position(|ch| *ch == 0).unwrap_or(name.len());
+            Ok(OsString::from_wide(&name[..length]).eq_ignore_ascii_case(target.as_os_str()))
+        }
+    };
+    Ok(Some(is_ours().unwrap_or(false)))
+}
+
+struct DesktopLinks {
+    work: PathBuf,
+    links: Vec<DesktopLink>,
+}
+
+struct DesktopLink {
+    live: PathBuf,
+    target: PathBuf,
+    install: bool,
+    backup: PathBuf,
+    stage: PathBuf,
+    moved_previous: bool,
+    activated: bool,
+}
+
+impl DesktopLinks {
+    fn prepare(
+        desktop: &Path,
+        install_dir: &Path,
+        selected: [bool; 4],
+    ) -> io::Result<Option<Self>> {
+        let mut changes = Vec::new();
+        for (app, install) in COMPONENTS.iter().zip(selected) {
+            let path = desktop.join(app.shortcut);
+            let target = install_dir.join(app.exe);
+            match owned_shortcut(&path, &target)? {
+                Some(false) if install => {
+                    return Err(io::Error::other(format!(
+                        "A different shortcut or file already exists at {}.",
+                        path.display()
+                    )))
+                }
+                Some(true) => changes.push((app, path, target, install)),
+                None if install => changes.push((app, path, target, true)),
+                _ => {}
+            }
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let work = reserve_work(desktop)?;
+        let links = changes
+            .into_iter()
+            .map(|(app, live, target, install)| DesktopLink {
+                live,
+                target,
+                install,
+                backup: work.join(format!("old-{}", app.shortcut)),
+                stage: work.join(app.shortcut),
+                moved_previous: false,
+                activated: false,
+            })
+            .collect();
+        let desktop = Self { work, links };
+        // SAFETY: The newly-created transaction directory lives throughout the synchronous call.
+        unsafe { SetFileAttributesW(PCWSTR(wide(&desktop.work).as_ptr()), FILE_ATTRIBUTE_HIDDEN)? };
+        for link in &desktop.links {
+            if link.install {
+                create_shortcut(&link.stage, &link.target, install_dir)?;
+            }
+        }
+        Ok(Some(desktop))
+    }
+
+    fn replace(&mut self) -> io::Result<()> {
+        for link in &mut self.links {
+            match owned_shortcut(&link.live, &link.target)? {
+                Some(true) => {
+                    fs::rename(&link.live, &link.backup)?;
+                    link.moved_previous = true;
+                }
+                Some(false) if link.install => {
+                    return Err(io::Error::other(format!(
+                        "A different shortcut or file already exists at {}.",
+                        link.live.display()
+                    )))
+                }
+                _ => {}
+            }
+            if link.install {
+                // Do not replace a file that appears between the ownership check and the move.
+                use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+                // SAFETY: Both NUL-terminated paths live through the synchronous rename.
+                unsafe {
+                    MoveFileExW(
+                        PCWSTR(wide(&link.stage).as_ptr()),
+                        PCWSTR(wide(&link.live).as_ptr()),
+                        MOVE_FILE_FLAGS(0),
+                    )?
+                };
+                link.activated = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let mut result = Ok(());
+        for link in self.links.iter_mut().rev() {
+            if let Err(error) = link.restore() {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
+    fn clean_backup(&mut self) -> io::Result<()> {
+        for link in &self.links {
+            if link.moved_previous {
+                fs::remove_file(&link.backup)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DesktopLink {
+    fn restore(&mut self) -> io::Result<()> {
+        if self.activated {
+            fs::rename(&self.live, &self.stage)?;
+            self.activated = false;
+        }
+        if self.moved_previous {
+            use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+            // SAFETY: Restore only if the destination is still free, using two live UTF-16 paths.
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(wide(&self.backup).as_ptr()),
+                    PCWSTR(wide(&self.live).as_ptr()),
+                    MOVE_FILE_FLAGS(0),
+                )?
+            };
+            self.moved_previous = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DesktopLinks {
+    fn drop(&mut self) {
+        for link in &self.links {
+            let _ = fs::remove_file(&link.stage);
+        }
+        let _ = fs::remove_dir(&self.work);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -251,27 +427,16 @@ impl ManagedDirectory {
     fn new(parent: &Path, content: Content) -> io::Result<Self> {
         let live = parent.join("Feather");
         validate(&live, content)?;
-        for n in 0..100 {
-            let work = parent.join(format!(".feather-setup-{}-{n}", std::process::id()));
-            match fs::create_dir(&work) {
-                Ok(()) => {
-                    return Ok(Self {
-                        live,
-                        stage: work.join("new"),
-                        backup: work.join("previous"),
-                        work,
-                        content,
-                        moved_previous: false,
-                        activated: false,
-                    })
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::other(
-            "Could not reserve a temporary setup folder.",
-        ))
+        let work = reserve_work(parent)?;
+        Ok(Self {
+            live,
+            stage: work.join("new"),
+            backup: work.join("previous"),
+            work,
+            content,
+            moved_previous: false,
+            activated: false,
+        })
     }
 
     fn prepare(&self) -> io::Result<()> {
