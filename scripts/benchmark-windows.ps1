@@ -5,10 +5,7 @@ $harness = Get-Content -Raw (Join-Path $PSScriptRoot 'smoke-windows.ps1')
 $definition = [regex]::Match($harness, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
 if (!$definition.Success) { throw 'Could not load the smoke harness window helpers.' }
 Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition $definition.Groups[1].Value
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
+$helpers = @'
 public static class BenchmarkWindow {
     public delegate bool Callback(IntPtr window, IntPtr extra);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr w, Callback callback, IntPtr extra);
@@ -23,6 +20,7 @@ public static class BenchmarkWindow {
     }
 }
 '@
+Add-Type -TypeDefinition ($definition.Groups[1].Value + "`n" + $helpers)
 function Has-Blue([IntPtr]$Window) {
     $rect = [FeatherWindow+Rect]::new()
     if (![FeatherWindow]::GetWindowRect($Window,[ref]$rect)) { return $false }
