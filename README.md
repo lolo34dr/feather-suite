@@ -35,6 +35,8 @@ These instructions describe the next build. The current public release is v0.0.1
 
 To remove an installation, open **Feather-Setup.exe** again and choose **Uninstall**. Setup removes the apps, shortcuts, and per-user registrations it manages. It leaves other apps' entries and unrelated files alone.
 
+Setup includes a **Check updates** action and bundles the Feather updater. The checker reads the latest stable public release from the official GitHub repository and compares semantic versions. Automatic installation is inactive until release assets have a trusted signing identity and signature verification is implemented.
+
 ## Open files in Feather
 
 With **Add Windows Explorer integration** enabled in Setup:

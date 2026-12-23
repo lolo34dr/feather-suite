@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/native", "apps/text", "apps/image", "apps/files", "apps/media", "apps/setup"]
+members = ["crates/native", "crates/update", "apps/text", "apps/image", "apps/files", "apps/media", "apps/setup", "apps/updater"]
 resolver = "2"
 
 [workspace.package]

@@ -48,6 +48,10 @@ pub const COMPONENTS: [Component; 4] = [
     component!("Feather Files", "feather-files"),
     component!("Feather Media", "feather-media"),
 ];
+const UPDATER_BYTES: &[u8] = include_bytes!(concat!(
+    env!("FEATHER_SETUP_PAYLOAD"),
+    "/feather-updater.exe"
+));
 
 pub struct Options {
     pub apps: [bool; 4],
@@ -140,6 +144,12 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
                 )?;
             }
         }
+        let mut updater = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(binaries.stage.join("feather-updater.exe"))?;
+        updater.write_all(UPDATER_BYTES)?;
+        updater.sync_all()?;
     }
 
     let registrations = selection
@@ -450,6 +460,7 @@ impl Content {
                 Self::Executables => component.exe,
                 Self::Shortcuts => component.shortcut,
             })
+            .chain((matches!(self, Self::Executables)).then_some("feather-updater.exe"))
             .chain([MARKER])
     }
 }

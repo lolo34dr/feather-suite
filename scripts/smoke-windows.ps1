@@ -297,6 +297,9 @@ if ($SetupOnly) {
                     if ($shortcut.TargetPath -ne $installed) { throw "Shortcut target differs for Feather $app." }
                 }
             }
+            if (-not (Test-Path -LiteralPath (Join-Path $install 'feather-updater.exe') -PathType Leaf)) {
+                throw 'Setup did not bundle the Feather updater.'
+            }
 
             $associations = @(
                 @('Text', '.txt', 'Feather.Text.Document'),

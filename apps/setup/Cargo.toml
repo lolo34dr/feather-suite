@@ -15,5 +15,6 @@ required-features = ["offline"]
 
 [target.'cfg(windows)'.dependencies]
 feather-native.workspace = true
+feather-update = { path = "../../crates/update" }
 windows = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell"] }

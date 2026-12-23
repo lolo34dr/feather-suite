@@ -1,5 +1,6 @@
 use crate::install::{self, Options, COMPONENTS};
 use feather_native::*;
+use feather_update::{check_latest, current_version, Check};
 use std::cell::{Cell, RefCell};
 
 const INSTALL: u16 = 10;
@@ -7,6 +8,7 @@ const UNINSTALL: u16 = 11;
 const CLOSE: u16 = 12;
 const STATUS: u16 = 13;
 const SETTINGS: u16 = 14;
+const UPDATES: u16 = 15;
 
 type SetupJob = Job<Result<String, String>>;
 
@@ -18,6 +20,7 @@ struct Setup {
     desktop: Cell<Window>,
     explorer: Cell<Window>,
     settings: Cell<Window>,
+    updates: Cell<Window>,
     install: Cell<Window>,
     uninstall: Cell<Window>,
     close: Cell<Window>,
@@ -31,7 +34,7 @@ impl Setup {
         for check in &self.checks {
             check.get().enable(!busy);
         }
-        for control in [&self.desktop, &self.explorer, &self.settings] {
+        for control in [&self.desktop, &self.explorer, &self.settings, &self.updates] {
             control.get().enable(!busy);
         }
         self.install.get().enable(!busy);
@@ -129,9 +132,12 @@ impl Setup {
         self.explorer
             .get()
             .place(margin, scale(230), width, scale(24));
+        self.updates
+            .get()
+            .place(margin, scale(261), scale(150), scale(28));
         self.status
             .get()
-            .place(margin, scale(274), width, buttons - scale(287));
+            .place(margin, scale(301), width, buttons - scale(314));
         self.progress
             .get()
             .place(margin, buttons - scale(24), width, scale(12));
@@ -177,6 +183,7 @@ impl App for Setup {
                 self.desktop.set(window.child("BUTTON", "Create desktop shortcuts", 30, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
                 self.explorer.set(window.child("BUTTON", "Add Windows Explorer integration", 31, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
                 self.settings.set(window.button("Default apps...", SETTINGS, Icon::Settings, ButtonStyle::Standard));
+                self.updates.set(window.button("Check updates", UPDATES, Icon::Settings, ButtonStyle::Standard));
                 // SAFETY: These synchronous checkbox messages use scalar arguments.
                 unsafe {
                     SendMessageW(self.desktop.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
@@ -228,6 +235,16 @@ impl App for Setup {
                     }
                 }
                 SETTINGS if self.job.borrow().is_none() => self.default_apps_menu(window),
+                UPDATES if self.job.borrow().is_none() => self.begin(window, || {
+                    let installed = current_version();
+                    Ok(match check_latest(&installed) {
+                        Ok(Check::Current) => format!("Feather {installed} is current."),
+                        Ok(Check::Available(version)) => format!(
+                            "Feather {version} is available. Automatic installation requires signed release assets."
+                        ),
+                        Err(error) => format!("Update check failed: {error}"),
+                    })
+                }),
                 CLOSE => window.close(),
                 _ => {}
             },
