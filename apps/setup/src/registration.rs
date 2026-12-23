@@ -286,6 +286,13 @@ pub fn apply(folder: &Path, selected: [bool; 4]) -> io::Result<()> {
     Ok(())
 }
 
+pub fn is_registered(app: FileApp, folder: &Path) -> io::Result<bool> {
+    entries(app, folder)
+        .iter()
+        .map(|entry| entry.read().map(|value| value == Some(entry.value.clone())))
+        .try_fold(true, |all, entry| entry.map(|matches| all && matches))
+}
+
 fn prune_empty(path: &str) {
     let Ok(Some(key)) = open(path, KEY_QUERY_VALUE) else {
         return;

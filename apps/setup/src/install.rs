@@ -1,4 +1,4 @@
-use feather_native::wide;
+use feather_native::{wide, FileApp};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -54,6 +54,47 @@ pub struct Options {
     pub desktop: bool,
     pub explorer: bool,
 }
+
+pub fn existing_options() -> io::Result<Option<Options>> {
+    let _apartment = Apartment::new()?;
+    let folder = known_folder(&FOLDERID_LocalAppData)?
+        .join("Programs")
+        .join("Feather");
+    if !validate(&folder, Content::Executables)? {
+        return Ok(None);
+    }
+    let apps = std::array::from_fn(|index| folder.join(COMPONENTS[index].exe).is_file());
+    let desktop = known_folder(&FOLDERID_Desktop)?;
+    let desktop_shortcuts = COMPONENTS
+        .iter()
+        .zip(apps)
+        .map(|(component, selected)| {
+            if !selected {
+                return Ok(false);
+            }
+            let link = desktop.join(component.shortcut);
+            let target = folder.join(component.exe);
+            owned_shortcut(&link, &target).map(|state| state == Some(true))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let registrations = FileApp::ALL
+        .into_iter()
+        .zip(apps)
+        .map(|(app, selected)| {
+            if selected {
+                crate::registration::is_registered(app, &folder)
+            } else {
+                Ok(false)
+            }
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(Some(Options {
+        apps,
+        desktop: desktop_shortcuts.contains(&true),
+        explorer: registrations.contains(&true),
+    }))
+}
+
 pub fn apply(selection: Option<Options>) -> Result<String, String> {
     apply_inner(selection).map_err(|error| error.to_string())
 }

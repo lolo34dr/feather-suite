@@ -395,6 +395,42 @@ if ($SetupOnly) {
                 throw 'Setup left a folder context-menu command.'
             }
         }
+        Invoke-Smoke $exe -Check {
+            param($window)
+            foreach ($id in @(21, 30, 31)) {
+                $check = [FeatherWindow]::GetDlgItem($window, $id)
+                if (-not [FeatherWindow]::PostMessage($check, 0xF1, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                    throw "Could not clear Setup option $id."
+                }
+            }
+            $status = [FeatherWindow]::GetDlgItem($window, 13)
+            Command $window 10
+            Wait-For 'partial Setup installation' {
+                [FeatherWindow]::Text($status) -like 'Installed the selected apps*' -and
+                    (Test-Path -LiteralPath (Join-Path $install 'feather-text.exe')) -and
+                    -not (Test-Path -LiteralPath (Join-Path $install 'feather-image.exe'))
+            } | Out-Null
+        }
+        Invoke-Smoke $exe -Check {
+            param($window, $process)
+            Wait-For 'preserved Setup selections after restart' {
+                [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 20), 0xF0) -eq 1 -and
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 21), 0xF0) -eq 0 -and
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 22), 0xF0) -eq 1 -and
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 23), 0xF0) -eq 1 -and
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 30), 0xF0) -eq 0 -and
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 31), 0xF0) -eq 0
+            } | Out-Null
+            Command $window 11
+            $confirm = Wait-For 'partial-install uninstall confirmation' {
+                $handle = [FeatherWindow]::Find($process.Id, '#32770')
+                if ($handle -ne [IntPtr]::Zero) { $handle }
+            }
+            Command $confirm 6
+            Wait-For 'partial-install uninstall' {
+                -not (Test-Path -LiteralPath $install)
+            } | Out-Null
+        }
         'Offline Setup installed all four exact executables, verified Shell launch, created Start menu and desktop shortcuts, upgraded, preserved defaults and an unrelated file, and uninstalled its registrations.'
     } finally {
         Remove-Item -LiteralPath $isolated -Recurse -Force

@@ -184,6 +184,26 @@ impl App for Setup {
                 }
                 self.progress.set(window.child("msctls_progress32", "", 32, PBS_MARQUEE, 0));
                 self.progress.get().show(false);
+                match install::existing_options() {
+                    Ok(Some(options)) => {
+                        for (check, selected) in self.checks.iter().zip(options.apps) {
+                            // SAFETY: BM_SETCHECK carries only the checkbox state.
+                            unsafe {
+                                SendMessageW(check.get().raw(), BM_SETCHECK,
+                                    if selected { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+                            }
+                        }
+                        // SAFETY: BM_SETCHECK carries only the checkbox state.
+                        unsafe {
+                            SendMessageW(self.desktop.get().raw(), BM_SETCHECK,
+                                if options.desktop { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+                            SendMessageW(self.explorer.get().raw(), BM_SETCHECK,
+                                if options.explorer { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+                        }
+                    }
+                    Ok(None) => self.uninstall.get().show(false),
+                    Err(error) => self.status.get().set_text(format!("Could not inspect the existing installation: {error}")),
+                }
                 self.layout(window);
             }
             WM_SIZE => self.layout(window),
@@ -217,7 +237,13 @@ impl App for Setup {
                     self.job.borrow_mut().take();
                     self.busy(false);
                     match result.map_err(|error| error.to_string()).and_then(|result| result) {
-                        Ok(message) => self.status.get().set_text(message),
+                        Ok(message) => {
+                            self.status.get().set_text(message);
+                            match install::existing_options() {
+                                Ok(options) => self.uninstall.get().show(options.is_some()),
+                                Err(error) => window.error(&format!("Could not inspect the installation.\n\n{error}")),
+                            }
+                        }
                         Err(error) => {
                             self.status.get().set_text("Setup could not complete the operation.");
                             window.error(&error);
