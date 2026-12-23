@@ -23,7 +23,7 @@ I wanted a few small Windows apps I could open on a slower PC to edit a note, lo
 2. All apps, desktop shortcuts, and Windows Explorer integration are selected by default. Change the selection if needed, then choose **Install**. Re-running Setup upgrades the installed apps and updates their shortcuts and registrations.
 3. For portable use, run a standalone executable or extract an individual ZIP or the complete bundle. The portable builds include their required app code in the executables. They use Windows' own imaging and media components.
 
-These instructions describe the next build. The current public release is v0.0.1. Development packages are available from the [Windows build workflow](https://github.com/lolo34dr/feather-suite/actions/workflows/windows.yml).
+Download Feather v0.0.2 from the [GitHub releases page](https://github.com/lolo34dr/feather-suite/releases). Development packages are available from the [Windows build workflow](https://github.com/lolo34dr/feather-suite/actions/workflows/windows.yml).
 
 | App | Main controls | Portable ZIP |
 | --- | --- | --- |
