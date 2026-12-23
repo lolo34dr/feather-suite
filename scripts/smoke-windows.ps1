@@ -372,6 +372,19 @@ if ($SetupOnly) {
             if ((Registered-Value $choice 'ProgId') -ne $defaultBefore -or (Registered-Value $choice 'Hash') -ne $hashBefore) {
                 throw 'Installing or upgrading changed the previous Windows default.'
             }
+            $automatic = [FeatherWindow]::GetDlgItem($window, 33)
+            if (-not [FeatherWindow]::PostMessage($automatic, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                throw 'Could not turn off sign-in update checks.'
+            }
+            Wait-For 'immediate update opt-out' {
+                $null -eq (Registered-Value 'Software\Microsoft\Windows\CurrentVersion\Run' 'FeatherUpdater')
+            } | Out-Null
+            if (-not [FeatherWindow]::PostMessage($automatic, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                throw 'Could not restore sign-in update checks.'
+            }
+            Wait-For 'restored update sign-in entry' {
+                (Registered-Value 'Software\Microsoft\Windows\CurrentVersion\Run' 'FeatherUpdater') -cne $null
+            } | Out-Null
 
             # Reject removal of an installation directory with a user-created file.
             $extra = Join-Path $install 'keep my file.txt'

@@ -112,6 +112,22 @@ pub fn installed_version() -> io::Result<Option<Version>> {
     read_installed_version(&folder)
 }
 
+pub fn set_updates(enabled: bool) -> io::Result<bool> {
+    if existing_options()?.is_none() {
+        return Ok(false);
+    }
+    let folder = known_folder(&FOLDERID_LocalAppData)?
+        .join("Programs")
+        .join("Feather");
+    if enabled && !folder.join("feather-updater.exe").is_file() {
+        return Err(io::Error::other(
+            "Run Install to add the updater before enabling sign-in checks.",
+        ));
+    }
+    crate::registration::set_updater(&folder, enabled)?;
+    Ok(true)
+}
+
 pub fn apply(selection: Option<Options>) -> Result<String, String> {
     apply_inner(selection).map_err(|error| error.to_string())
 }

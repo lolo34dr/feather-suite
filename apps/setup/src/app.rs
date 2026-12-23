@@ -16,6 +16,8 @@ type SetupJob = Job<Result<String, String>>;
 struct Setup {
     heading: Cell<Window>,
     integration_heading: Cell<Window>,
+    update_heading: Cell<Window>,
+    version: Cell<Window>,
     checks: [Cell<Window>; 4],
     desktop: Cell<Window>,
     explorer: Cell<Window>,
@@ -31,6 +33,17 @@ struct Setup {
 }
 
 impl Setup {
+    fn refresh_version(&self) {
+        let label = match install::installed_version() {
+            Ok(Some(version)) => format!(
+                "Installed version {version}. Signed automatic installation is unavailable."
+            ),
+            Ok(None) => "No installed Feather version found.".into(),
+            Err(error) => format!("Could not read the installed version: {error}"),
+        };
+        self.version.get().set_text(label);
+    }
+
     fn busy(&self, busy: bool) {
         for check in &self.checks {
             check.get().enable(!busy);
@@ -139,15 +152,21 @@ impl Setup {
         self.explorer
             .get()
             .place(margin, scale(230), width, scale(24));
-        self.automatic
+        self.update_heading
             .get()
             .place(margin, scale(260), width, scale(24));
+        self.version
+            .get()
+            .place(margin, scale(284), width, scale(24));
+        self.automatic
+            .get()
+            .place(margin, scale(309), width, scale(24));
         self.updates
             .get()
-            .place(margin, scale(292), scale(150), scale(28));
+            .place(margin, scale(340), scale(150), scale(28));
         self.status
             .get()
-            .place(margin, scale(332), width, buttons - scale(345));
+            .place(margin, scale(378), width, buttons - scale(391));
         self.progress
             .get()
             .place(margin, buttons - scale(24), width, scale(12));
@@ -179,6 +198,8 @@ impl App for Setup {
             WM_CREATE => {
                 self.heading.set(window.child("STATIC", "Choose the Feather apps to install for this Windows account.", 0, 0, 0));
                 self.integration_heading.set(window.child("STATIC", "Windows integration", 0, 0, 0));
+                self.update_heading.set(window.child("STATIC", "Updates", 0, 0, 0));
+                self.version.set(window.child("STATIC", "", 0, 0, 0));
                 for (index, (check, app)) in self.checks.iter().zip(&COMPONENTS).enumerate() {
                     let child = window.child("BUTTON", app.name, 20 + index as u16,
                         WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0);
@@ -225,9 +246,26 @@ impl App for Setup {
                     Ok(None) => self.uninstall.get().show(false),
                     Err(error) => self.status.get().set_text(format!("Could not inspect the existing installation: {error}")),
                 }
+                self.refresh_version();
                 self.layout(window);
             }
             WM_SIZE => self.layout(window),
+            WM_COMMAND if low(w) == 33 && high(w) == BN_CLICKED as u16 && self.job.borrow().is_none() => {
+                let enabled = unsafe { SendMessageW(self.automatic.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize };
+                match install::set_updates(enabled) {
+                    Ok(true) => self.status.get().set_text(if enabled {
+                        "Update checks will run at sign-in."
+                    } else {
+                        "Automatic sign-in checks are off."
+                    }),
+                    Ok(false) => self.status.get().set_text("The update setting will apply when you install Feather."),
+                    Err(error) => {
+                        unsafe { SendMessageW(self.automatic.get().raw(), BM_SETCHECK,
+                            if enabled { BST_UNCHECKED } else { BST_CHECKED } as usize, 0); }
+                        window.error(&error.to_string());
+                    }
+                }
+            }
             WM_COMMAND if high(w) == 0 => match low(w) {
                 INSTALL if self.job.borrow().is_none() => {
                     let selected = std::array::from_fn(|index| {
@@ -275,6 +313,7 @@ impl App for Setup {
                     match result.map_err(|error| error.to_string()).and_then(|result| result) {
                         Ok(message) => {
                             self.status.get().set_text(message);
+                            self.refresh_version();
                             match install::existing_options() {
                                 Ok(options) => self.uninstall.get().show(options.is_some()),
                                 Err(error) => window.error(&format!("Could not inspect the installation.\n\n{error}")),

@@ -323,6 +323,19 @@ pub fn updater_enabled(folder: &Path) -> io::Result<bool> {
     Ok(entry.read()? == Some(entry.value))
 }
 
+pub fn set_updater(folder: &Path, enabled: bool) -> io::Result<()> {
+    let entry = updater_entry(folder);
+    match (enabled, entry.read()?) {
+        (true, None) => entry.set(),
+        (true, Some(value)) if value == entry.value => Ok(()),
+        (true, Some(_)) => Err(io::Error::other(
+            "Another application owns the FeatherUpdater sign-in entry.",
+        )),
+        (false, Some(value)) if value == entry.value => entry.remove(),
+        (false, _) => Ok(()),
+    }
+}
+
 pub fn is_registered(app: FileApp, folder: &Path) -> io::Result<bool> {
     entries(app, folder)
         .iter()
