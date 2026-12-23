@@ -298,10 +298,21 @@ pub(crate) unsafe fn theme_message(
                 FillRect(w as _, &window.client(), brush(false));
                 Some(1)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                let canvas = msg != WM_CTLCOLORSTATIC;
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let canvas = !matches!(msg, WM_CTLCOLORSTATIC | WM_CTLCOLORBTN);
                 let colors = palette();
-                SetTextColor(w as _, colors.text);
+                let disabled = msg == WM_CTLCOLORBTN
+                    && GetWindowLongPtrW(l as _, GWL_STYLE) as u32 & WS_DISABLED != 0;
+                let text = if disabled {
+                    if THEME.load(Ordering::Relaxed) == 2 {
+                        GetSysColor(COLOR_GRAYTEXT)
+                    } else {
+                        colors.border
+                    }
+                } else {
+                    colors.text
+                };
+                SetTextColor(w as _, text);
                 SetBkColor(
                     w as _,
                     if canvas {
