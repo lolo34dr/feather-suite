@@ -28,6 +28,8 @@ const CANCEL: u16 = 14;
 const EXIT: u16 = 15;
 const OPEN_WITH: u16 = 16;
 const PREVIEW: u16 = 17;
+const CLEAR_FILTER: u16 = 18;
+const FILTER_EDIT: u16 = 106;
 const PLACES: u16 = 40;
 const CRUMBS: u16 = 50;
 const PLACE_NAMES: [&str; 5] = ["Home", "Desktop", "Documents", "Downloads", "Pictures"];
@@ -221,6 +223,8 @@ enum NameAction {
 struct Browser {
     list: Cell<Window>,
     address: Cell<Window>,
+    filter: Cell<Window>,
+    clear_filter: Cell<Window>,
     status: Cell<Window>,
     back: Cell<Window>,
     forward: Cell<Window>,
@@ -231,7 +235,8 @@ struct Browser {
     cancel: Cell<Window>,
     name_action: RefCell<Option<NameAction>>,
     history: RefCell<History>,
-    rows: RefCell<Vec<Entry>>,
+    rows: RefCell<Vec<Arc<Entry>>>,
+    all_rows: RefCell<Vec<Arc<Entry>>>,
     sort: Cell<Sort>,
     navigation: RefCell<Option<Job<io::Result<Listing>>>>,
     canceled: RefCell<Option<Arc<AtomicBool>>>,
@@ -292,22 +297,31 @@ impl Browser {
                 line,
             );
         }
+        self.filter.get().place(
+            sidebar + margin,
+            row * 2,
+            (width - sidebar - button - 3 * margin).max(unit(80)),
+            line,
+        );
+        self.clear_filter
+            .get()
+            .place(width - button - margin, row * 2, button, line);
         let naming = self.name_action.borrow().is_some();
         if naming {
             self.name.get().place(
                 sidebar + margin,
-                row * 2,
+                row * 3,
                 width - sidebar - 2 * button - 4 * margin,
                 line,
             );
             self.apply
                 .get()
-                .place(width - 2 * button - 2 * margin, row * 2, button, line);
+                .place(width - 2 * button - 2 * margin, row * 3, button, line);
             self.cancel
                 .get()
-                .place(width - button - margin, row * 2, button, line);
+                .place(width - button - margin, row * 3, button, line);
         }
-        let top = if naming { row * 3 } else { row * 2 };
+        let top = if naming { row * 4 } else { row * 3 };
         for (index, control) in self.sidebar.iter().enumerate() {
             control.get().place(
                 margin,
@@ -461,9 +475,34 @@ impl Browser {
     }
 
     fn count_status(&self) {
-        self.status
-            .get()
-            .set_text(format!("{} items", self.rows.borrow().len()));
+        let count = self.rows.borrow().len();
+        let total = self.all_rows.borrow().len();
+        if self.filter.get().text().is_empty() {
+            self.status.get().set_text(format!("{count} items"));
+        } else {
+            self.status
+                .get()
+                .set_text(format!("Filter active · {count} of {total} items"));
+        }
+    }
+
+    fn apply_filter(&self) {
+        let query = String::from_utf16_lossy(&self.filter.get().text()).to_lowercase();
+        // SAFETY: The owner-data list reads rows only on this UI thread.
+        unsafe {
+            SendMessageW(self.list.get().raw(), LVM_SETITEMCOUNT, 0, 0);
+            *self.rows.borrow_mut() = self
+                .all_rows
+                .borrow()
+                .iter()
+                .filter(|entry| entry.sort_name.contains(&query))
+                .cloned()
+                .collect();
+            let count = self.rows.borrow().len();
+            SendMessageW(self.list.get().raw(), LVM_SETITEMCOUNT, count, 0);
+        }
+        self.list.get().invalidate();
+        self.count_status();
     }
 
     fn finish(&self, window: Window) {
@@ -514,15 +553,8 @@ impl Browser {
                 self.history
                     .borrow_mut()
                     .landed(listing.folder, listing.route);
-                // SAFETY: Sends scalar list lengths on the UI thread, after publishing its backing rows.
-                unsafe {
-                    SendMessageW(self.list.get().raw(), LVM_SETITEMCOUNT, 0, 0);
-                    *self.rows.borrow_mut() = listing.rows;
-                    let count = self.rows.borrow().len();
-                    SendMessageW(self.list.get().raw(), LVM_SETITEMCOUNT, count, 0);
-                }
-                self.list.get().invalidate();
-                self.count_status();
+                *self.all_rows.borrow_mut() = listing.rows.into_iter().map(Arc::new).collect();
+                self.apply_filter();
                 self.refresh_buttons();
             }
             Err(error) => {
@@ -651,6 +683,11 @@ impl Browser {
         }
         if id == GO {
             self.address(window);
+            return;
+        }
+        if id == CLEAR_FILTER {
+            self.filter.get().set_text("");
+            self.filter.get().focus();
             return;
         }
         if self.navigation.borrow().is_some() {
@@ -831,6 +868,28 @@ impl App for Browser {
                     WS_TABSTOP | ES_AUTOHSCROLL as u32,
                     WS_EX_CLIENTEDGE,
                 ));
+                self.filter.set(window.child(
+                    "EDIT",
+                    "",
+                    FILTER_EDIT,
+                    WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                    WS_EX_CLIENTEDGE,
+                ));
+                // SAFETY: The edit control copies the cue banner during this synchronous call.
+                unsafe {
+                    SendMessageW(
+                        self.filter.get().raw(),
+                        0x1501,
+                        0,
+                        wide("Filter filenames").as_ptr() as isize,
+                    );
+                }
+                self.clear_filter.set(window.button(
+                    "Clear",
+                    CLEAR_FILTER,
+                    Icon::Search,
+                    ButtonStyle::Standard,
+                ));
                 self.go
                     .set(window.button("Go", GO, Icon::Right, ButtonStyle::Primary));
                 self.name.set(window.child(
@@ -930,6 +989,9 @@ impl App for Browser {
             }
             WM_SIZE => self.layout(window),
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => self.set_list_colors(),
+            WM_COMMAND if low(w) == FILTER_EDIT && high(w) == EN_CHANGE as u16 => {
+                self.apply_filter();
+            }
             WM_COMMAND if high(w) == 0 => self.command(window, low(w)),
             WM_WORK => self.finish(window),
             WM_NOTIFY => return self.notify(window, l),
@@ -946,18 +1008,30 @@ impl App for Browser {
     }
 
     fn key(&self, window: Window, key: u16) -> bool {
-        let in_text = self.address.get().has_focus() || self.name.get().has_focus();
+        let in_text = self.address.get().has_focus()
+            || self.name.get().has_focus()
+            || self.filter.get().has_focus();
         let id = match key {
             VK_RETURN if self.name.get().has_focus() => APPLY,
             VK_RETURN if self.address.get().has_focus() => GO,
+            VK_RETURN if self.filter.get().has_focus() => {
+                self.list.get().focus();
+                return true;
+            }
             VK_RETURN if self.list.get().has_focus() => OPEN,
             VK_ESCAPE if self.name_action.borrow().is_some() => CANCEL,
+            VK_ESCAPE if self.filter.get().has_focus() => CLEAR_FILTER,
             VK_DELETE if !in_text => RECYCLE,
             0x71 if !in_text => RENAME,
             0x74 => REFRESH,
             0x4C if key_down(VK_CONTROL) => {
                 self.address.get().focus();
                 self.address.get().send(EM_SETSEL, 0, -1);
+                return true;
+            }
+            0x46 if key_down(VK_CONTROL) => {
+                self.filter.get().focus();
+                self.filter.get().send(EM_SETSEL, 0, -1);
                 return true;
             }
             0x4E if key_down(VK_CONTROL) && key_down(VK_SHIFT) => NEW_FOLDER,

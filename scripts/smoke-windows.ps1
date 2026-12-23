@@ -504,6 +504,16 @@ try {
                 [FeatherWindow]::Text($address) -ceq $fixtures -and
                     [FeatherWindow]::Value($list, 0x1004) -eq $fileCount
             } | Out-Null
+            $filter = [FeatherWindow]::GetDlgItem($window, 106)
+            [FeatherWindow]::SetText($filter, 'café notes')
+            Wait-For 'filtered file list' {
+                [FeatherWindow]::Value($list, 0x1004) -eq 1
+            } | Out-Null
+            Command $window 18
+            Wait-For 'cleared filename filter' {
+                [FeatherWindow]::Text($filter) -ceq '' -and
+                    [FeatherWindow]::Value($list, 0x1004) -eq $fileCount
+            } | Out-Null
             Command $window 6
             $name = [FeatherWindow]::GetDlgItem($window, 102)
             Wait-For 'new folder name field' { [FeatherWindow]::Text($name) -ceq 'New folder' } | Out-Null
