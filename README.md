@@ -29,7 +29,7 @@ These instructions describe the next build. The current public release is v0.0.1
 | --- | --- | --- |
 | Feather Text | Edit plain text, find text, toggle word wrap, and check line, column, encoding, and line endings. | `feather-text-windows-x64.zip` |
 | Feather Image | Browse images, fit, zoom, rotate, view frames, or use fullscreen. **Info** shows dimensions and format. | `feather-image-windows-x64.zip` |
-| Feather Files | Navigate with breadcrumbs and Quick Access, preview text on demand, and open files through Windows. | `feather-files-windows-x64.zip` |
+| Feather Files | Navigate with breadcrumbs, Quick Access, and three saved Favorites. Filter filenames in the current folder, preview text on demand, and open files through Windows. | `feather-files-windows-x64.zip` |
 | Feather Media | Seek with the keyboard or mouse, adjust volume, enter fullscreen, and select available audio tracks or load subtitles. | `feather-media-windows-x64.zip` |
 | Feather suite | The four standalone executables together. | `feather-suite-windows-x64.zip` |
 

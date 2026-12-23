@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -30,12 +31,73 @@ const OPEN_WITH: u16 = 16;
 const PREVIEW: u16 = 17;
 const CLEAR_FILTER: u16 = 18;
 const FILTER_EDIT: u16 = 106;
+const PIN_FOLDER: u16 = 19;
+const UNPIN_FOLDER: u16 = 20;
 const PLACES: u16 = 40;
 const CRUMBS: u16 = 50;
+const FAVORITES: u16 = 60;
+const FAVORITE_LIMIT: usize = 3;
 const PLACE_NAMES: [&str; 5] = ["Home", "Desktop", "Documents", "Downloads", "Pictures"];
 
+fn favorites_path() -> io::Result<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    // SAFETY: Copy the Known Folder path before releasing the COM allocation.
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
+            .map_err(io::Error::other)?;
+        let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(folder.join("Feather").join("files-favorites.bin"))
+    }
+}
+
+fn load_favorites(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if bytes.len() > 256 * 1024 || bytes.len() % 2 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid favorites data.",
+        ));
+    }
+    let words: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(words
+        .split(|word| *word == 0)
+        .filter(|item| !item.is_empty())
+        .take(FAVORITE_LIMIT)
+        .map(|item| PathBuf::from(OsString::from_wide(item)))
+        .collect())
+}
+
+fn save_favorites(path: &Path, favorites: &[PathBuf]) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    for favorite in favorites {
+        for word in favorite.as_os_str().encode_wide().chain(std::iter::once(0)) {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing settings folder."))?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!("files-favorites-{}.tmp", std::process::id()));
+    fs::write(&temporary, bytes)?;
+    let result = replace_file(&temporary, path);
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 fn places() -> [Option<PathBuf>; 5] {
-    use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::*;
     [
@@ -246,6 +308,9 @@ struct Browser {
     clear_cut: Cell<bool>,
     transfer: RefCell<Option<(PathBuf, bool)>>,
     sidebar: [Cell<Window>; 5],
+    favorite_label: Cell<Window>,
+    favorite_buttons: [Cell<Window>; FAVORITE_LIMIT],
+    favorites: RefCell<Vec<PathBuf>>,
     locations: RefCell<[Option<PathBuf>; 5]>,
     breadcrumbs: [Cell<Window>; 5],
     trail: RefCell<Vec<PathBuf>>,
@@ -255,6 +320,48 @@ struct Browser {
 }
 
 impl Browser {
+    fn refresh_favorites(&self) {
+        let favorites = self.favorites.borrow();
+        for (index, button) in self.favorite_buttons.iter().enumerate() {
+            if let Some(path) = favorites.get(index) {
+                button
+                    .get()
+                    .set_text(path.file_name().unwrap_or(path.as_os_str()));
+                button.get().show(true);
+            } else {
+                button.get().show(false);
+            }
+        }
+    }
+
+    fn change_favorites(&self, window: Window, pin: bool) {
+        let current = self.history.borrow().current.clone();
+        if current.as_os_str().is_empty() {
+            return;
+        }
+        let mut favorites = self.favorites.borrow().clone();
+        if pin {
+            if favorites.contains(&current) {
+                return;
+            }
+            if favorites.len() == FAVORITE_LIMIT {
+                window.error("Favorites is full. Unpin a folder before adding another.");
+                return;
+            }
+            favorites.push(current);
+        } else {
+            favorites.retain(|path| path != &current);
+        }
+        let result = favorites_path().and_then(|path| save_favorites(&path, &favorites));
+        match result {
+            Ok(()) => {
+                *self.favorites.borrow_mut() = favorites;
+                self.refresh_favorites();
+            }
+            Err(error) => window.error(&format!("Could not save Favorites.\n\n{error}")),
+        }
+    }
+
     fn layout(&self, window: Window) {
         let width = window.client().right;
         let height = window.client().bottom;
@@ -326,6 +433,18 @@ impl Browser {
             control.get().place(
                 margin,
                 row + index as i32 * (line + unit(5)),
+                sidebar - margin * 2,
+                line,
+            );
+        }
+        let favorites_top = row + self.sidebar.len() as i32 * (line + unit(5)) + unit(10);
+        self.favorite_label
+            .get()
+            .place(margin, favorites_top, sidebar - margin * 2, line);
+        for (index, button) in self.favorite_buttons.iter().enumerate() {
+            button.get().place(
+                margin,
+                favorites_top + line + index as i32 * (line + unit(5)),
                 sidebar - margin * 2,
                 line,
             );
@@ -650,6 +769,12 @@ impl Browser {
             PLACES..=44 => self.locations.borrow()[usize::from(id - PLACES)]
                 .clone()
                 .map(|path| (path, Route::Visit)),
+            FAVORITES..=62 => self
+                .favorites
+                .borrow()
+                .get(usize::from(id - FAVORITES))
+                .cloned()
+                .map(|path| (path, Route::Visit)),
             CRUMBS..=54 => self
                 .trail
                 .borrow()
@@ -691,6 +816,10 @@ impl Browser {
             return;
         }
         if self.navigation.borrow().is_some() {
+            return;
+        }
+        if matches!(id, PIN_FOLDER | UNPIN_FOLDER) {
+            self.change_favorites(window, id == PIN_FOLDER);
             return;
         }
         match (id, self.selected()) {
@@ -849,6 +978,13 @@ impl App for Browser {
                                 (PREVIEW, "&Preview selected file"),
                             ],
                         ),
+                        (
+                            "F&avorites",
+                            &[
+                                (PIN_FOLDER, "&Pin current folder"),
+                                (UNPIN_FOLDER, "&Unpin current folder"),
+                            ],
+                        ),
                     ],
                 );
                 self.back
@@ -928,6 +1064,21 @@ impl App for Browser {
                     control.enable(self.locations.borrow()[index].is_some());
                     button.set(control);
                 }
+                self.favorite_label
+                    .set(window.child("STATIC", "Favorites", 0, 0, 0));
+                for (index, button) in self.favorite_buttons.iter().enumerate() {
+                    button.set(window.button(
+                        "",
+                        FAVORITES + index as u16,
+                        Icon::Files,
+                        ButtonStyle::Standard,
+                    ));
+                }
+                match favorites_path().and_then(|path| load_favorites(&path)) {
+                    Ok(favorites) => *self.favorites.borrow_mut() = favorites,
+                    Err(error) => window.error(&format!("Could not load Favorites.\n\n{error}")),
+                }
+                self.refresh_favorites();
                 for (index, button) in self.breadcrumbs.iter().enumerate() {
                     let control = window.child("BUTTON", "", CRUMBS + index as u16, WS_TABSTOP, 0);
                     control.show(false);
@@ -1047,4 +1198,22 @@ impl App for Browser {
 
 pub fn run() {
     feather_native::run(Brand::Files, "Feather Files", 900, 650, Browser::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn favorites_round_trip_unicode_paths() {
+        let path =
+            std::env::temp_dir().join(format!("feather-favorites-test-{}.bin", std::process::id()));
+        let favorites = vec![
+            PathBuf::from(r"C:\Users\café\Images"),
+            PathBuf::from(r"D:\写真"),
+        ];
+        save_favorites(&path, &favorites).unwrap();
+        assert_eq!(load_favorites(&path).unwrap(), favorites);
+        fs::remove_file(path).unwrap();
+    }
 }
