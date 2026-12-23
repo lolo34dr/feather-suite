@@ -514,6 +514,20 @@ try {
                 [FeatherWindow]::Text($filter) -ceq '' -and
                     [FeatherWindow]::Value($list, 0x1004) -eq $fileCount
             } | Out-Null
+            Command $window 19
+            $favorite = [FeatherWindow]::GetDlgItem($window, 60)
+            Wait-For 'pinned folder button' {
+                [FeatherWindow]::Text($favorite) -ceq [IO.Path]::GetFileName($fixtures)
+            } | Out-Null
+            Command $window 40
+            Wait-For 'navigated away from favorite' {
+                [FeatherWindow]::Text($address) -cne $fixtures
+            } | Out-Null
+            Command $window 60
+            Wait-For 'returned to pinned folder' {
+                [FeatherWindow]::Text($address) -ceq $fixtures
+            } | Out-Null
+            Command $window 20
             Command $window 6
             $name = [FeatherWindow]::GetDlgItem($window, 102)
             Wait-For 'new folder name field' { [FeatherWindow]::Text($name) -ceq 'New folder' } | Out-Null
