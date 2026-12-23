@@ -300,6 +300,10 @@ if ($SetupOnly) {
             if (-not (Test-Path -LiteralPath (Join-Path $install 'feather-updater.exe') -PathType Leaf)) {
                 throw 'Setup did not bundle the Feather updater.'
             }
+            $updaterCommand = ('"' + (Join-Path $install 'feather-updater.exe') + '" --automatic')
+            if ((Registered-Value 'Software\Microsoft\Windows\CurrentVersion\Run' 'FeatherUpdater') -cne $updaterCommand) {
+                throw 'Setup did not register the updater for sign-in.'
+            }
             if ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw) -ne '0.0.2') {
                 throw 'Setup did not record the installed version.'
             }
@@ -400,10 +404,13 @@ if ($SetupOnly) {
                 $null -ne (Registered-Value 'Software\Classes\Directory\Background\shell\Feather.OpenFolder\command' '')) {
                 throw 'Setup left a folder context-menu command.'
             }
+            if ($null -ne (Registered-Value 'Software\Microsoft\Windows\CurrentVersion\Run' 'FeatherUpdater')) {
+                throw 'Setup left an updater sign-in entry.'
+            }
         }
         Invoke-Smoke $exe -Check {
             param($window)
-            foreach ($id in @(21, 30, 31)) {
+            foreach ($id in @(21, 30, 31, 33)) {
                 $check = [FeatherWindow]::GetDlgItem($window, $id)
                 if (-not [FeatherWindow]::PostMessage($check, 0xF1, [IntPtr]::Zero, [IntPtr]::Zero)) {
                     throw "Could not clear Setup option $id."
@@ -425,7 +432,8 @@ if ($SetupOnly) {
                     [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 22), 0xF0) -eq 1 -and
                     [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 23), 0xF0) -eq 1 -and
                     [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 30), 0xF0) -eq 0 -and
-                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 31), 0xF0) -eq 0
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 31), 0xF0) -eq 0 -and
+                    [FeatherWindow]::Value([FeatherWindow]::GetDlgItem($window, 33), 0xF0) -eq 0
             } | Out-Null
             Command $window 11
             $confirm = Wait-For 'partial-install uninstall confirmation' {

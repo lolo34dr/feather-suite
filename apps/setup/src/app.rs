@@ -19,6 +19,7 @@ struct Setup {
     checks: [Cell<Window>; 4],
     desktop: Cell<Window>,
     explorer: Cell<Window>,
+    automatic: Cell<Window>,
     settings: Cell<Window>,
     updates: Cell<Window>,
     install: Cell<Window>,
@@ -34,7 +35,13 @@ impl Setup {
         for check in &self.checks {
             check.get().enable(!busy);
         }
-        for control in [&self.desktop, &self.explorer, &self.settings, &self.updates] {
+        for control in [
+            &self.desktop,
+            &self.explorer,
+            &self.automatic,
+            &self.settings,
+            &self.updates,
+        ] {
             control.get().enable(!busy);
         }
         self.install.get().enable(!busy);
@@ -132,12 +139,15 @@ impl Setup {
         self.explorer
             .get()
             .place(margin, scale(230), width, scale(24));
+        self.automatic
+            .get()
+            .place(margin, scale(260), width, scale(24));
         self.updates
             .get()
-            .place(margin, scale(261), scale(150), scale(28));
+            .place(margin, scale(292), scale(150), scale(28));
         self.status
             .get()
-            .place(margin, scale(301), width, buttons - scale(314));
+            .place(margin, scale(332), width, buttons - scale(345));
         self.progress
             .get()
             .place(margin, buttons - scale(24), width, scale(12));
@@ -161,7 +171,7 @@ impl Setup {
 
 impl App for Setup {
     fn min_size(&self) -> (i32, i32) {
-        (505, 435)
+        (505, 480)
     }
 
     fn message(&self, window: Window, msg: u32, w: WPARAM, _: LPARAM) -> Option<LRESULT> {
@@ -182,12 +192,14 @@ impl App for Setup {
                 self.status.set(window.child("STATIC", "Setup adds the selected apps to your Start menu.", STATUS, 0, 0));
                 self.desktop.set(window.child("BUTTON", "Create desktop shortcuts", 30, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
                 self.explorer.set(window.child("BUTTON", "Add Windows Explorer integration", 31, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
+                self.automatic.set(window.child("BUTTON", "Check for updates at sign-in", 33, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
                 self.settings.set(window.button("Default apps...", SETTINGS, Icon::Settings, ButtonStyle::Standard));
                 self.updates.set(window.button("Check updates", UPDATES, Icon::Settings, ButtonStyle::Standard));
                 // SAFETY: These synchronous checkbox messages use scalar arguments.
                 unsafe {
                     SendMessageW(self.desktop.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
                     SendMessageW(self.explorer.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
+                    SendMessageW(self.automatic.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
                 }
                 self.progress.set(window.child("msctls_progress32", "", 32, PBS_MARQUEE, 0));
                 self.progress.get().show(false);
@@ -206,6 +218,8 @@ impl App for Setup {
                                 if options.desktop { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
                             SendMessageW(self.explorer.get().raw(), BM_SETCHECK,
                                 if options.explorer { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
+                            SendMessageW(self.automatic.get().raw(), BM_SETCHECK,
+                                if options.updates { BST_CHECKED } else { BST_UNCHECKED } as usize, 0);
                         }
                     }
                     Ok(None) => self.uninstall.get().show(false),
@@ -220,12 +234,13 @@ impl App for Setup {
                         // SAFETY: BM_GETCHECK takes no pointer arguments on this child button.
                         unsafe { SendMessageW(self.checks[index].get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
                     });
-                    if selected.contains(&true) { // SAFETY: The two checkbox messages carry scalar arguments only.
-                        let (desktop, explorer) = unsafe {
+                    if selected.contains(&true) { // SAFETY: The checkbox messages carry scalar arguments only.
+                        let (desktop, explorer, updates) = unsafe {
                             (SendMessageW(self.desktop.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize,
-                             SendMessageW(self.explorer.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
+                             SendMessageW(self.explorer.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize,
+                             SendMessageW(self.automatic.get().raw(), BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
                         };
-                        self.begin(window, move || install::apply(Some(Options { apps: selected, desktop, explorer }))); }
+                        self.begin(window, move || install::apply(Some(Options { apps: selected, desktop, explorer, updates }))); }
                     else { window.error("Select at least one Feather app to install."); }
                 }
                 UNINSTALL if self.job.borrow().is_none() => {
@@ -284,7 +299,7 @@ pub fn run() {
         Brand::Setup,
         concat!("Feather Setup v", env!("CARGO_PKG_VERSION")),
         570,
-        462,
+        510,
         Setup::default(),
     );
 }

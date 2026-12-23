@@ -1,4 +1,5 @@
 use feather_native::{association_types, wide, FileApp};
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -8,6 +9,18 @@ use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_ID
 const CLASSES: &str = r"Software\Classes";
 const REGISTERED: &str = r"Software\RegisteredApplications";
 const DIRECTORY_VERB: &str = "Feather.OpenFolder";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn updater_entry(folder: &Path) -> Entry {
+    let mut command = OsString::from("\"");
+    command.push(folder.join("feather-updater.exe"));
+    command.push("\" --automatic");
+    Entry {
+        key: RUN_KEY.into(),
+        name: "FeatherUpdater".into(),
+        value: wide(&command),
+    }
+}
 
 struct Entry {
     key: String,
@@ -186,7 +199,7 @@ impl Entry {
     }
 }
 
-pub fn apply(folder: &Path, selected: [bool; 4]) -> io::Result<()> {
+pub fn apply(folder: &Path, selected: [bool; 4], updates: bool) -> io::Result<()> {
     let mut changes = Vec::<(Entry, bool)>::new();
     let update = (|| {
         for (app, install) in FileApp::ALL.into_iter().zip(selected) {
@@ -217,6 +230,25 @@ pub fn apply(folder: &Path, selected: [bool; 4]) -> io::Result<()> {
                     changes.push((entry, false));
                 }
             }
+        }
+        let entry = updater_entry(folder);
+        let current = entry.read()?;
+        if updates {
+            match current {
+                None => {
+                    entry.set()?;
+                    changes.push((entry, true));
+                }
+                Some(value) if value == entry.value => {}
+                Some(_) => {
+                    return Err(io::Error::other(
+                        "Another application owns the FeatherUpdater sign-in entry.",
+                    ))
+                }
+            }
+        } else if current.as_ref() == Some(&entry.value) {
+            entry.remove()?;
+            changes.push((entry, false));
         }
         Ok(())
     })();
@@ -284,6 +316,11 @@ pub fn apply(folder: &Path, selected: [bool; 4]) -> io::Result<()> {
     }
     notify();
     Ok(())
+}
+
+pub fn updater_enabled(folder: &Path) -> io::Result<bool> {
+    let entry = updater_entry(folder);
+    Ok(entry.read()? == Some(entry.value))
 }
 
 pub fn is_registered(app: FileApp, folder: &Path) -> io::Result<bool> {

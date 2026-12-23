@@ -58,6 +58,7 @@ pub struct Options {
     pub apps: [bool; 4],
     pub desktop: bool,
     pub explorer: bool,
+    pub updates: bool,
 }
 
 pub fn existing_options() -> io::Result<Option<Options>> {
@@ -97,6 +98,7 @@ pub fn existing_options() -> io::Result<Option<Options>> {
         apps,
         desktop: desktop_shortcuts.contains(&true),
         explorer: registrations.contains(&true),
+        updates: crate::registration::updater_enabled(&folder)?,
     }))
 }
 
@@ -177,7 +179,11 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
         if let Some(directory) = &mut desktop_shortcuts {
             directory.replace()?;
         }
-        crate::registration::apply(&binaries.live, registrations)
+        crate::registration::apply(
+            &binaries.live,
+            registrations,
+            selection.as_ref().is_some_and(|options| options.updates),
+        )
     })();
     if let Err(error) = operation {
         let desktop_restore = desktop_shortcuts

@@ -4,6 +4,7 @@ use feather_update::{check_latest, installed_version, Check};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 fn status_path() -> io::Result<PathBuf> {
     let folder = std::env::var_os("LOCALAPPDATA")
@@ -15,6 +16,19 @@ fn status_path() -> io::Result<PathBuf> {
 }
 
 fn main() {
+    let automatic = std::env::args_os().any(|argument| argument == "--automatic");
+    if automatic {
+        if let Ok(path) = status_path() {
+            if let Ok(age) = fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .and_then(|modified| modified.elapsed().map_err(io::Error::other))
+            {
+                if age < Duration::from_secs(24 * 60 * 60) {
+                    return;
+                }
+            }
+        }
+    }
     let version = std::env::current_exe().and_then(|path| {
         path.parent()
             .map(installed_version)
