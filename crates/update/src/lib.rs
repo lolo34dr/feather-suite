@@ -1,6 +1,7 @@
-use semver::Version;
+pub use semver::Version;
 use serde_json::Value;
 use std::io::{self, Read};
+use std::path::Path;
 use std::time::Duration;
 
 const RELEASE_URL: &str = "https://api.github.com/repos/lolo34dr/feather-suite/releases/latest";
@@ -55,8 +56,15 @@ pub fn check_latest(installed: &Version) -> io::Result<Check> {
     release_status(&body, installed)
 }
 
-pub fn current_version() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version is valid semver")
+pub fn installed_version(folder: &Path) -> io::Result<Option<Version>> {
+    let text = match std::fs::read_to_string(folder.join("version.txt")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let version = Version::parse(text.trim())
+        .map_err(|error| io::Error::other(format!("Invalid installed version: {error}")))?;
+    Ok(Some(version))
 }
 
 #[cfg(test)]
@@ -91,5 +99,18 @@ mod tests {
         ] {
             assert!(release_status(body, &installed).is_err());
         }
+    }
+
+    #[test]
+    fn reads_installed_version_file() {
+        let folder = std::env::temp_dir().join(format!("feather-version-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(installed_version(&folder).unwrap(), None);
+        std::fs::write(folder.join("version.txt"), "0.0.2").unwrap();
+        assert_eq!(
+            installed_version(&folder).unwrap(),
+            Some(Version::new(0, 0, 2))
+        );
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

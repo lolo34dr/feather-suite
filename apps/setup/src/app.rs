@@ -1,6 +1,6 @@
 use crate::install::{self, Options, COMPONENTS};
 use feather_native::*;
-use feather_update::{check_latest, current_version, Check};
+use feather_update::{check_latest, Check};
 use std::cell::{Cell, RefCell};
 
 const INSTALL: u16 = 10;
@@ -236,7 +236,11 @@ impl App for Setup {
                 }
                 SETTINGS if self.job.borrow().is_none() => self.default_apps_menu(window),
                 UPDATES if self.job.borrow().is_none() => self.begin(window, || {
-                    let installed = current_version();
+                    let installed = match install::installed_version() {
+                        Ok(Some(version)) => version,
+                        Ok(None) => return Ok("Feather is not installed, or its installed version is unknown.".into()),
+                        Err(error) => return Ok(format!("Could not read the installed version: {error}")),
+                    };
                     Ok(match check_latest(&installed) {
                         Ok(Check::Current) => format!("Feather {installed} is current."),
                         Ok(Check::Available(version)) => format!(

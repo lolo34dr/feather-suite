@@ -1,4 +1,5 @@
 use feather_native::{wide, FileApp};
+use feather_update::{installed_version as read_installed_version, Version};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -99,6 +100,16 @@ pub fn existing_options() -> io::Result<Option<Options>> {
     }))
 }
 
+pub fn installed_version() -> io::Result<Option<Version>> {
+    if existing_options()?.is_none() {
+        return Ok(None);
+    }
+    let folder = known_folder(&FOLDERID_LocalAppData)?
+        .join("Programs")
+        .join("Feather");
+    read_installed_version(&folder)
+}
+
 pub fn apply(selection: Option<Options>) -> Result<String, String> {
     apply_inner(selection).map_err(|error| error.to_string())
 }
@@ -150,6 +161,10 @@ fn apply_inner(selection: Option<Options>) -> io::Result<String> {
             .open(binaries.stage.join("feather-updater.exe"))?;
         updater.write_all(UPDATER_BYTES)?;
         updater.sync_all()?;
+        fs::write(
+            binaries.stage.join("version.txt"),
+            env!("CARGO_PKG_VERSION"),
+        )?;
     }
 
     let registrations = selection
@@ -461,6 +476,7 @@ impl Content {
                 Self::Shortcuts => component.shortcut,
             })
             .chain((matches!(self, Self::Executables)).then_some("feather-updater.exe"))
+            .chain((matches!(self, Self::Executables)).then_some("version.txt"))
             .chain([MARKER])
     }
 }

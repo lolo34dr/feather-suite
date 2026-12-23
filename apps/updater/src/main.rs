@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use feather_update::{check_latest, current_version, Check};
+use feather_update::{check_latest, installed_version, Check};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -15,13 +15,21 @@ fn status_path() -> io::Result<PathBuf> {
 }
 
 fn main() {
-    let installed = current_version();
-    let status = match check_latest(&installed) {
-        Ok(Check::Current) => format!("Feather {installed} is current."),
-        Ok(Check::Available(version)) => format!(
-            "Feather {version} is available. Automatic installation requires signed release assets."
-        ),
-        Err(error) => format!("Update check failed: {error}"),
+    let version = std::env::current_exe().and_then(|path| {
+        path.parent()
+            .map(installed_version)
+            .unwrap_or_else(|| Err(io::Error::other("Missing install folder.")))
+    });
+    let status = match version {
+        Ok(Some(version)) => match check_latest(&version) {
+            Ok(Check::Current) => format!("Feather {version} is current."),
+            Ok(Check::Available(latest)) => format!(
+                "Feather {latest} is available. Automatic installation requires signed release assets."
+            ),
+            Err(error) => format!("Update check failed: {error}"),
+        },
+        Ok(None) => "Installed Feather version is unknown.".into(),
+        Err(error) => format!("Could not read the installed version: {error}"),
     };
     if let Ok(path) = status_path() {
         let _ = fs::write(path, status);

@@ -300,6 +300,9 @@ if ($SetupOnly) {
             if (-not (Test-Path -LiteralPath (Join-Path $install 'feather-updater.exe') -PathType Leaf)) {
                 throw 'Setup did not bundle the Feather updater.'
             }
+            if ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw) -ne '0.0.2') {
+                throw 'Setup did not record the installed version.'
+            }
 
             $associations = @(
                 @('Text', '.txt', 'Feather.Text.Document'),
