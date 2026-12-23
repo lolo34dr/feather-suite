@@ -304,6 +304,13 @@ if ($SetupOnly) {
             if ((Registered-Value 'Software\Microsoft\Windows\CurrentVersion\Run' 'FeatherUpdater') -cne $updaterCommand) {
                 throw 'Setup did not register the updater for sign-in.'
             }
+            $updateStatus = Join-Path $local 'Feather/update-status.txt'
+            New-Item -ItemType Directory -Path (Split-Path -Parent $updateStatus) -Force | Out-Null
+            [IO.File]::WriteAllText($updateStatus, 'Checked today')
+            $updater = Start-Process -FilePath (Join-Path $install 'feather-updater.exe') -ArgumentList '--automatic' -Wait -PassThru
+            if ($updater.ExitCode -ne 0 -or (Get-Content -LiteralPath $updateStatus -Raw) -cne 'Checked today') {
+                throw 'The sign-in updater repeated a recent check.'
+            }
             if ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw) -ne '0.0.2') {
                 throw 'Setup did not record the installed version.'
             }
@@ -421,7 +428,8 @@ if ($SetupOnly) {
             Wait-For 'partial Setup installation' {
                 [FeatherWindow]::Text($status) -like 'Installed the selected apps*' -and
                     (Test-Path -LiteralPath (Join-Path $install 'feather-text.exe')) -and
-                    -not (Test-Path -LiteralPath (Join-Path $install 'feather-image.exe'))
+                    -not (Test-Path -LiteralPath (Join-Path $install 'feather-image.exe')) -and
+                    $null -eq (Registered-Value 'Software\Microsoft\Windows\CurrentVersion\Run' 'FeatherUpdater')
             } | Out-Null
         }
         Invoke-Smoke $exe -Check {
