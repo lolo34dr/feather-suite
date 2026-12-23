@@ -2,6 +2,7 @@ use crate::document::{decode, encode, Format, MAX_BYTES};
 use feather_native::*;
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -38,6 +39,7 @@ struct Editor {
     notice: Cell<Window>,
     path: RefCell<Option<PathBuf>>,
     format: Cell<Format>,
+    disk_fingerprint: Cell<Option<u64>>,
     job: RefCell<Option<Job<io::Result<Change>>>>,
     finding: Cell<bool>,
     can_close: Cell<bool>,
@@ -53,11 +55,17 @@ enum Action {
 }
 
 enum Change {
-    Opened(PathBuf, String, Format),
-    Saved(PathBuf, Option<Action>),
+    Opened(PathBuf, String, Format, u64),
+    Saved(PathBuf, Option<Action>, u64),
 }
 
-fn read(path: &Path) -> io::Result<(String, Format)> {
+fn fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn read(path: &Path) -> io::Result<(String, Format, u64)> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAX_BYTES as u64 + 1)
@@ -65,11 +73,19 @@ fn read(path: &Path) -> io::Result<(String, Format)> {
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("This file exceeds the 8 MiB limit."));
     }
-    decode(&bytes)
+    let (text, format) = decode(&bytes)?;
+    Ok((text, format, fingerprint(&bytes)))
 }
 
-fn save(path: &Path, text: &[u16], format: Format) -> io::Result<()> {
+fn save(path: &Path, text: &[u16], format: Format, expected: Option<u64>) -> io::Result<u64> {
     let bytes = encode(text, format)?;
+    if let Some(expected) = expected {
+        if fingerprint(&fs::read(path)?) != expected {
+            return Err(io::Error::other(
+                "The file changed on disk. Save As to keep both versions, or reopen it before saving.",
+            ));
+        }
+    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Choose a destination folder."))?;
@@ -83,7 +99,7 @@ fn save(path: &Path, text: &[u16], format: Format) -> io::Result<()> {
                 if result.is_err() {
                     let _ = fs::remove_file(&temp);
                 }
-                return result;
+                return result.map(|()| fingerprint(&bytes));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -262,9 +278,17 @@ impl Editor {
         window.set_text(title);
     }
 
-    fn set_document(&self, window: Window, path: Option<PathBuf>, text: String, format: Format) {
+    fn set_document(
+        &self,
+        window: Window,
+        path: Option<PathBuf>,
+        text: String,
+        format: Format,
+        disk_fingerprint: Option<u64>,
+    ) {
         *self.path.borrow_mut() = path;
         self.format.set(format);
+        self.disk_fingerprint.set(disk_fingerprint);
         self.edit.get().set_text(text);
         self.edit.get().send(EM_SETMODIFY, 0, 0);
         self.title(window);
@@ -288,11 +312,12 @@ impl Editor {
         self.job.borrow_mut().take();
         self.edit.get().send(EM_SETREADONLY, 0, 0);
         match result.and_then(|result| result) {
-            Ok(Change::Opened(path, text, format)) => {
-                self.set_document(window, Some(path), text, format)
+            Ok(Change::Opened(path, text, format, fingerprint)) => {
+                self.set_document(window, Some(path), text, format, Some(fingerprint))
             }
-            Ok(Change::Saved(path, after)) => {
+            Ok(Change::Saved(path, after, fingerprint)) => {
                 *self.path.borrow_mut() = Some(path);
+                self.disk_fingerprint.set(Some(fingerprint));
                 self.edit.get().send(EM_SETMODIFY, 0, 0);
                 self.title(window);
                 if let Some(action) = after {
@@ -308,12 +333,12 @@ impl Editor {
 
     fn perform(&self, window: Window, action: Action) {
         match action {
-            Action::New => self.set_document(window, None, String::new(), Format::default()),
+            Action::New => self.set_document(window, None, String::new(), Format::default(), None),
             Action::Open(path) => self.begin(window, move || {
-                let (text, format) = read(&path).map_err(|e| {
+                let (text, format, fingerprint) = read(&path).map_err(|e| {
                     io::Error::other(format!("Could not open {}.\n\n{e}", path.display()))
                 })?;
-                Ok(Change::Opened(path, text, format))
+                Ok(Change::Opened(path, text, format, fingerprint))
             }),
             Action::Close => {
                 self.can_close.set(true);
@@ -358,11 +383,16 @@ impl Editor {
         };
         let text = self.edit.get().text();
         let format = self.format.get();
+        let expected = if !save_as && self.path.borrow().as_ref() == Some(&path) {
+            self.disk_fingerprint.get()
+        } else {
+            None
+        };
         self.begin(window, move || {
-            save(&path, &text, format).map_err(|e| {
+            let fingerprint = save(&path, &text, format, expected).map_err(|e| {
                 io::Error::other(format!("Could not save {}.\n\n{e}", path.display()))
             })?;
-            Ok(Change::Saved(path, after))
+            Ok(Change::Saved(path, after, fingerprint))
         });
     }
 
