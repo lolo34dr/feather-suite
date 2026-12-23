@@ -106,6 +106,9 @@ impl Window {
                 crate::appearance::system_font(self.dpi()) as usize,
                 1,
             );
+            if class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_AUTOCHECKBOX as u32 {
+                SetWindowTheme(child.raw(), wide("").as_ptr(), wide("").as_ptr());
+            }
             if push {
                 crate::appearance::watch_button(child, 0);
             }
