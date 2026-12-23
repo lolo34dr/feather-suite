@@ -11,3 +11,8 @@ pub use file_types::*;
 mod appearance;
 #[cfg(windows)]
 pub use appearance::*;
+
+#[cfg(windows)]
+mod icons;
+#[cfg(windows)]
+pub use icons::*;

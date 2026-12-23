@@ -13,6 +13,7 @@ type SetupJob = Job<Result<String, String>>;
 #[derive(Default)]
 struct Setup {
     heading: Cell<Window>,
+    integration_heading: Cell<Window>,
     checks: [Cell<Window>; 4],
     desktop: Cell<Window>,
     explorer: Cell<Window>,
@@ -108,54 +109,60 @@ impl Setup {
     fn layout(&self, window: Window) {
         let scale = |value| window.scale(value);
         let rect = window.client();
-        let margin = scale(16);
+        let margin = scale(22);
         let width = rect.right - 2 * margin;
-        self.heading.get().place(margin, margin, width, scale(38));
+        self.heading
+            .get()
+            .place(margin, scale(24), width, scale(38));
+        self.integration_heading
+            .get()
+            .place(margin, scale(173), width, scale(24));
         for (index, check) in self.checks.iter().enumerate() {
             check
                 .get()
                 .place(margin, scale(56 + 26 * index as i32), width, scale(24));
         }
-        let buttons = rect.bottom - margin - scale(28);
+        let buttons = rect.bottom - margin - scale(34);
         self.desktop
             .get()
-            .place(margin, scale(170), width, scale(24));
+            .place(margin, scale(200), width, scale(24));
         self.explorer
             .get()
-            .place(margin, scale(200), width, scale(24));
+            .place(margin, scale(230), width, scale(24));
         self.status
             .get()
-            .place(margin, scale(236), width, buttons - scale(244));
+            .place(margin, scale(274), width, buttons - scale(287));
         self.progress
             .get()
             .place(margin, buttons - scale(24), width, scale(12));
         self.settings
             .get()
-            .place(margin + scale(216), buttons, scale(146), scale(28));
+            .place(margin + scale(216), buttons, scale(146), scale(34));
         self.install
             .get()
-            .place(margin, buttons, scale(100), scale(28));
+            .place(margin, buttons, scale(100), scale(34));
         self.uninstall
             .get()
-            .place(margin + scale(108), buttons, scale(100), scale(28));
+            .place(margin + scale(108), buttons, scale(100), scale(34));
         self.close.get().place(
             rect.right - margin - scale(90),
             buttons,
             scale(90),
-            scale(28),
+            scale(34),
         );
     }
 }
 
 impl App for Setup {
     fn min_size(&self) -> (i32, i32) {
-        (480, 390)
+        (505, 435)
     }
 
     fn message(&self, window: Window, msg: u32, w: WPARAM, _: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_CREATE => {
                 self.heading.set(window.child("STATIC", "Choose the Feather apps to install for this Windows account.", 0, 0, 0));
+                self.integration_heading.set(window.child("STATIC", "Windows integration", 0, 0, 0));
                 for (index, (check, app)) in self.checks.iter().zip(&COMPONENTS).enumerate() {
                     let child = window.child("BUTTON", app.name, 20 + index as u16,
                         WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0);
@@ -163,13 +170,13 @@ impl App for Setup {
                     unsafe { SendMessageW(child.raw(), BM_SETCHECK, BST_CHECKED as usize, 0) };
                     check.set(child);
                 }
-                self.install.set(window.child("BUTTON", "Install", INSTALL, WS_TABSTOP, 0));
+                self.install.set(window.button("Install", INSTALL, Icon::Install, ButtonStyle::Primary));
                 self.uninstall.set(window.child("BUTTON", "Uninstall...", UNINSTALL, WS_TABSTOP, 0));
                 self.close.set(window.child("BUTTON", "Close", CLOSE, WS_TABSTOP, 0));
                 self.status.set(window.child("STATIC", "Setup adds the selected apps to your Start menu.", STATUS, 0, 0));
                 self.desktop.set(window.child("BUTTON", "Create desktop shortcuts", 30, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
                 self.explorer.set(window.child("BUTTON", "Add Windows Explorer integration", 31, WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0));
-                self.settings.set(window.child("BUTTON", "Default apps...", SETTINGS, WS_TABSTOP, 0));
+                self.settings.set(window.button("Default apps...", SETTINGS, Icon::Settings, ButtonStyle::Standard));
                 // SAFETY: These synchronous checkbox messages use scalar arguments.
                 unsafe {
                     SendMessageW(self.desktop.get().raw(), BM_SETCHECK, BST_CHECKED as usize, 0);
@@ -227,9 +234,10 @@ impl App for Setup {
 
 pub fn run() {
     feather_native::run(
+        Brand::Setup,
         concat!("Feather Setup v", env!("CARGO_PKG_VERSION")),
-        550,
-        435,
+        570,
+        462,
         Setup::default(),
     );
 }

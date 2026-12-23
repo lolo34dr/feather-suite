@@ -19,12 +19,12 @@ const FIND_NEXT: u16 = 11;
 const WRAP: u16 = 12;
 const DEFAULT: u16 = 13;
 const SELECTED: u32 = WM_APP + 3;
-const TOOLS: [(u16, &str, i32); 5] = [
-    (NEW, "New", 60),
-    (OPEN, "Open", 65),
-    (SAVE, "Save", 65),
-    (FIND, "Find", 65),
-    (WRAP, "Wrap", 96),
+const TOOLS: [(u16, &str, i32, Icon); 5] = [
+    (NEW, "New", 70, Icon::New),
+    (OPEN, "Open", 76, Icon::Open),
+    (SAVE, "Save", 76, Icon::Save),
+    (FIND, "Find", 72, Icon::Search),
+    (WRAP, "Wrap", 78, Icon::Wrap),
 ];
 const EDIT: u16 = 100;
 const QUERY: u16 = 101;
@@ -160,7 +160,7 @@ impl Editor {
 
     fn layout(&self, window: Window) {
         let r = window.client();
-        let toolbar = window.scale(42);
+        let toolbar = window.scale(50);
         let row = if self.finding.get() {
             window.scale(36)
         } else {
@@ -168,7 +168,7 @@ impl Editor {
         };
         let margin = window.scale(8);
         let mut x = margin;
-        for (button, (_, _, width)) in self.tools.iter().zip(TOOLS) {
+        for (button, (_, _, width, _)) in self.tools.iter().zip(TOOLS) {
             button
                 .get()
                 .place(x, margin, window.scale(width), toolbar - 2 * margin);
@@ -439,8 +439,17 @@ impl App for Editor {
                 );
                 self.edit.set(self.make_edit(window));
                 self.status.set(window.child("STATIC", "", 104, 0, 0));
-                for (button, (id, label, _)) in self.tools.iter().zip(TOOLS) {
-                    button.set(window.child("BUTTON", label, id, WS_TABSTOP, 0));
+                for (button, (id, label, _, icon)) in self.tools.iter().zip(TOOLS) {
+                    button.set(window.button(
+                        label,
+                        id,
+                        icon,
+                        if id == SAVE {
+                            ButtonStyle::Primary
+                        } else {
+                            ButtonStyle::Standard
+                        },
+                    ));
                 }
                 self.status();
                 window.accept_drops();
@@ -543,5 +552,11 @@ unsafe extern "system" fn edit_proc(
 }
 
 pub fn run() {
-    feather_native::run("Untitled - Feather Text", 820, 600, Editor::default());
+    feather_native::run(
+        Brand::Text,
+        "Untitled - Feather Text",
+        820,
+        600,
+        Editor::default(),
+    );
 }

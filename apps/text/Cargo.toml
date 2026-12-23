@@ -1,4 +1,5 @@
 [package]
+build = "../../crates/native/link-icon.rs"
 name = "feather-text"
 version.workspace = true
 edition.workspace = true

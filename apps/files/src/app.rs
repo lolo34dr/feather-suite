@@ -256,7 +256,7 @@ impl Browser {
         let unit = |n| window.scale(n);
         let margin = unit(8);
         let button = unit(68);
-        let line = unit(26);
+        let line = unit(31);
         for (index, control) in [self.back.get(), self.forward.get(), self.up.get()]
             .into_iter()
             .enumerate()
@@ -276,7 +276,7 @@ impl Browser {
             .get()
             .place(width - button - margin, margin, button, line);
         let row = line + 2 * margin;
-        let sidebar = unit(108);
+        let sidebar = unit(132);
         let details = if self.detail_open.get() {
             (width / 3).min(unit(270))
         } else {
@@ -815,10 +815,15 @@ impl App for Browser {
                     ],
                 );
                 self.back
-                    .set(window.child("BUTTON", "Back", BACK, WS_TABSTOP, 0));
-                self.forward
-                    .set(window.child("BUTTON", "Forward", FORWARD, WS_TABSTOP, 0));
-                self.up.set(window.child("BUTTON", "Up", UP, WS_TABSTOP, 0));
+                    .set(window.button("Back", BACK, Icon::Left, ButtonStyle::Standard));
+                self.forward.set(window.button(
+                    "Forward",
+                    FORWARD,
+                    Icon::Right,
+                    ButtonStyle::IconOnly,
+                ));
+                self.up
+                    .set(window.button("Up", UP, Icon::Up, ButtonStyle::Standard));
                 self.address.set(window.child(
                     "EDIT",
                     "",
@@ -826,7 +831,8 @@ impl App for Browser {
                     WS_TABSTOP | ES_AUTOHSCROLL as u32,
                     WS_EX_CLIENTEDGE,
                 ));
-                self.go.set(window.child("BUTTON", "Go", GO, WS_TABSTOP, 0));
+                self.go
+                    .set(window.button("Go", GO, Icon::Right, ButtonStyle::Primary));
                 self.name.set(window.child(
                     "EDIT",
                     "",
@@ -835,7 +841,7 @@ impl App for Browser {
                     WS_EX_CLIENTEDGE,
                 ));
                 self.apply
-                    .set(window.child("BUTTON", "Apply", APPLY, WS_TABSTOP, 0));
+                    .set(window.button("Apply", APPLY, Icon::Check, ButtonStyle::Primary));
                 self.cancel
                     .set(window.child("BUTTON", "Cancel", CANCEL, WS_TABSTOP, 0));
                 self.list.set(window.child(
@@ -848,8 +854,18 @@ impl App for Browser {
                 self.status.set(window.child("STATIC", "", 0, 0, 0));
                 *self.locations.borrow_mut() = places();
                 for (index, (button, label)) in self.sidebar.iter().zip(PLACE_NAMES).enumerate() {
-                    let control =
-                        window.child("BUTTON", label, PLACES + index as u16, WS_TABSTOP, 0);
+                    let control = window.button(
+                        label,
+                        PLACES + index as u16,
+                        [
+                            Icon::Home,
+                            Icon::Desktop,
+                            Icon::Text,
+                            Icon::Install,
+                            Icon::Image,
+                        ][index],
+                        ButtonStyle::Standard,
+                    );
                     control.enable(self.locations.borrow()[index].is_some());
                     button.set(control);
                 }
@@ -956,5 +972,5 @@ impl App for Browser {
 }
 
 pub fn run() {
-    feather_native::run("Feather Files", 900, 650, Browser::default());
+    feather_native::run(Brand::Files, "Feather Files", 900, 650, Browser::default());
 }

@@ -107,10 +107,27 @@ impl Window {
                 1,
             );
             if push {
-                crate::appearance::watch_button(child);
+                crate::appearance::watch_button(child, 0);
             }
             child
         }
+    }
+
+    pub fn button(
+        self,
+        title: &str,
+        id: u16,
+        icon: crate::Icon,
+        style: crate::ButtonStyle,
+    ) -> Self {
+        let child = self.child("BUTTON", title, id, WS_TABSTOP, 0);
+        child.set_button_art(icon, style);
+        child
+    }
+
+    pub fn set_button_art(self, icon: crate::Icon, style: crate::ButtonStyle) {
+        crate::appearance::watch_button(self, (icon as usize + 1) | ((style as usize) << 8));
+        self.invalidate();
     }
 
     pub fn send(self, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -354,13 +371,14 @@ pub trait App {
     }
 }
 
-pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
+pub fn run<A: App>(brand: crate::Brand, title: &str, width: i32, height: i32, app: A) {
     // SAFETY: The UI lives on this thread. App stays at a stable address until the message loop
     // and window destruction finish. The procedure borrows App immutably, including on reentry.
     unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         }
+        let icon = brand.activate();
         crate::appearance::refresh_theme(Window::default());
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -376,7 +394,7 @@ pub fn run<A: App>(title: &str, width: i32, height: i32, app: A) {
             lpfnWndProc: Some(procedure::<A>),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hIcon: crate::appearance::app_icon(),
+            hIcon: icon,
             hbrBackground: (COLOR_WINDOW + 1) as _,
             lpszClassName: class_name.as_ptr(),
             ..std::mem::zeroed()

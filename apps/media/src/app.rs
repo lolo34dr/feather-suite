@@ -249,8 +249,8 @@ impl Player {
         let r = window.client();
         let scale = |units| window.scale(units);
         let margin = scale(8);
-        let row = scale(26);
-        let bar = if self.full.active() { 0 } else { scale(78) };
+        let row = scale(33);
+        let bar = if self.full.active() { 0 } else { scale(92) };
         let captions = if self.captions_on.get() { scale(48) } else { 0 };
         let y = (r.bottom - bar).max(0);
         self.video.get().place(0, 0, r.right, y - captions);
@@ -259,11 +259,11 @@ impl Player {
             .get()
             .place(margin, y - captions, r.right - 2 * margin, captions);
         let controls = [
-            (&self.open, 55),
-            (&self.play, 58),
-            (&self.audio_button, 56),
-            (&self.caption_button, 70),
-            (&self.full_button, 76),
+            (&self.open, 73),
+            (&self.play, 78),
+            (&self.audio_button, 75),
+            (&self.caption_button, 94),
+            (&self.full_button, 101),
         ];
         let mut x = margin;
         for (control, width) in controls {
@@ -400,6 +400,10 @@ impl Player {
         self.play
             .get()
             .set_text(if playing { "Pause" } else { "Play" });
+        self.play.get().set_button_art(
+            if playing { Icon::Pause } else { Icon::Play },
+            ButtonStyle::Primary,
+        );
         // SAFETY: The timer is attached to this live UI window and uses WM_TIMER, not a callback.
         unsafe {
             if playing {
@@ -725,7 +729,7 @@ unsafe extern "system" fn video_proc(
 
 impl App for Player {
     fn min_size(&self) -> (i32, i32) {
-        (575, 340)
+        (640, 350)
     }
 
     fn message(&self, window: Window, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
@@ -756,20 +760,27 @@ impl App for Player {
                 self.video
                     .set(window.child("STATIC", "", 0, SS_BLACKRECT, 0));
                 self.open
-                    .set(window.child("BUTTON", "Open...", OPEN, WS_TABSTOP, 0));
+                    .set(window.button("Open...", OPEN, Icon::Open, ButtonStyle::Standard));
                 self.play
-                    .set(window.child("BUTTON", "Play", PLAY, WS_TABSTOP, 0));
-                self.full_button
-                    .set(window.child("BUTTON", "Fullscreen", FULL, WS_TABSTOP, 0));
-                self.caption_button.set(window.child(
-                    "BUTTON",
+                    .set(window.button("Play", PLAY, Icon::Play, ButtonStyle::Primary));
+                self.full_button.set(window.button(
+                    "Fullscreen",
+                    FULL,
+                    Icon::Full,
+                    ButtonStyle::Standard,
+                ));
+                self.caption_button.set(window.button(
                     "Subtitles",
                     CAPTIONS,
-                    WS_TABSTOP,
-                    0,
+                    Icon::Captions,
+                    ButtonStyle::Standard,
                 ));
-                self.audio_button
-                    .set(window.child("BUTTON", "Audio", AUDIO, WS_TABSTOP, 0));
+                self.audio_button.set(window.button(
+                    "Audio",
+                    AUDIO,
+                    Icon::Audio,
+                    ButtonStyle::Standard,
+                ));
                 self.subtitle_text
                     .set(window.child("STATIC", "", 15, SS_CENTER, 0));
                 self.subtitle_text.get().show(false);
@@ -884,7 +895,7 @@ pub fn run() {
     // feather_native::run returns, and CoUninitialize balances only successful initialization.
     match unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok() {
         Ok(()) => {
-            feather_native::run("Feather Media", 860, 620, Player::default());
+            feather_native::run(Brand::Media, "Feather Media", 860, 620, Player::default());
             unsafe { CoUninitialize() };
         }
         Err(error) => Window::default().error(&format!("{COMPONENTS}\n\n{error}")),

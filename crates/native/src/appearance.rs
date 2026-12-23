@@ -10,7 +10,9 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi}
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -24,6 +26,13 @@ pub struct Palette {
 
 const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
     red as u32 | ((green as u32) << 8) | ((blue as u32) << 16)
+}
+
+fn mix(color: u32, background: u32) -> u32 {
+    let a = color.to_le_bytes();
+    let b = background.to_le_bytes();
+    let channel = |index: usize| ((u16::from(a[index]) * 7 + u16::from(b[index])) / 8) as u8;
+    rgb(channel(0), channel(1), channel(2))
 }
 
 const LIGHT: Palette = Palette {
@@ -45,7 +54,8 @@ const DARK: Palette = Palette {
 static THEME: AtomicU8 = AtomicU8::new(0);
 
 pub fn palette() -> Palette {
-    match THEME.load(Ordering::Relaxed) {
+    let theme = THEME.load(Ordering::Relaxed);
+    let mut result = match theme {
         1 => DARK,
         2 => {
             // SAFETY: These are standard system color indices.
@@ -61,7 +71,49 @@ pub fn palette() -> Palette {
             }
         }
         _ => LIGHT,
+    };
+    if theme != 2 {
+        let colors = [
+            (
+                rgb(49, 89, 190),
+                rgb(154, 185, 255),
+                rgb(226, 236, 255),
+                rgb(44, 58, 89),
+            ),
+            (
+                rgb(0, 111, 97),
+                rgb(113, 225, 199),
+                rgb(220, 244, 238),
+                rgb(36, 67, 64),
+            ),
+            (
+                rgb(131, 77, 12),
+                rgb(250, 198, 117),
+                rgb(253, 239, 213),
+                rgb(76, 57, 34),
+            ),
+            (
+                rgb(104, 68, 185),
+                rgb(198, 172, 253),
+                rgb(239, 231, 254),
+                rgb(62, 49, 88),
+            ),
+            (
+                rgb(20, 108, 94),
+                rgb(125, 222, 194),
+                rgb(222, 246, 235),
+                rgb(42, 67, 62),
+            ),
+        ];
+        let (light, dark, light_hover, dark_hover) =
+            colors[usize::from(BRAND.load(Ordering::Relaxed))];
+        (result.accent, result.hover) = if theme == 1 {
+            (dark, dark_hover)
+        } else {
+            (light, light_hover)
+        };
     }
+    result
 }
 
 fn brush(canvas: bool) -> HBRUSH {
@@ -159,21 +211,28 @@ pub(crate) fn system_font(dpi: u32) -> HFONT {
     }
 }
 
-pub(crate) fn app_icon() -> HICON {
-    #[repr(align(4))]
-    struct Icon([u8; include_bytes!("../assets/feather-icon.dib").len()]);
-    static DATA: Icon = Icon(*include_bytes!("../assets/feather-icon.dib"));
-    // SAFETY: DATA contains the DWORD-aligned RT_ICON DIB plus its monochrome mask.
-    unsafe {
-        CreateIconFromResourceEx(
-            DATA.0.as_ptr(),
-            DATA.0.len() as u32,
-            1,
-            0x30000,
-            32,
-            32,
-            LR_DEFAULTCOLOR,
-        )
+#[derive(Clone, Copy)]
+pub enum Brand {
+    Text,
+    Image,
+    Files,
+    Media,
+    Setup,
+}
+
+static BRAND: AtomicU8 = AtomicU8::new(4);
+
+impl Brand {
+    pub(crate) fn activate(self) -> HICON {
+        BRAND.store(self as u8, Ordering::Relaxed);
+        match self {
+            Self::Text => Icon::AppText,
+            Self::Image => Icon::AppImage,
+            Self::Files => Icon::AppFiles,
+            Self::Media => Icon::AppMedia,
+            Self::Setup => Icon::AppSetup,
+        }
+        .handle(None)
     }
 }
 
@@ -183,9 +242,9 @@ pub(crate) unsafe extern "system" fn scale_child(hwnd: HWND, dpi: LPARAM) -> i32
     1
 }
 
-pub(crate) fn watch_button(button: Window) {
+pub(crate) fn watch_button(button: Window, art: usize) {
     // SAFETY: Both subclass callbacks and button messages run on this UI thread.
-    unsafe { SetWindowSubclass(button.raw(), Some(button_proc), 1, 0) };
+    unsafe { SetWindowSubclass(button.raw(), Some(button_proc), 1, art) };
 }
 
 unsafe extern "system" fn button_proc(
@@ -266,46 +325,114 @@ pub(crate) unsafe fn theme_message(
                 let pressed = item.itemState & ODS_SELECTED != 0;
                 let disabled = item.itemState & ODS_DISABLED != 0;
                 let hovered = !disabled && PtInRect(&item.rcItem, cursor) != 0;
-                let fill = if pressed || hovered {
+                let dpi = GetDpiForWindow(item.hwndItem).max(96);
+                let scale = |units: i32| (units * dpi as i32 + 48) / 96;
+                let mut art = 0;
+                GetWindowSubclass(item.hwndItem, Some(button_proc), 1, &mut art);
+                let icon = (art & 255)
+                    .checked_sub(1)
+                    .and_then(|index| Icon::ALL.get(index));
+                let style = art >> 8;
+                let theme = THEME.load(Ordering::Relaxed);
+                let primary = style == ButtonStyle::Primary as usize && !disabled && theme != 2;
+                let fill = if primary {
+                    if pressed || hovered {
+                        mix(colors.accent, colors.surface)
+                    } else {
+                        colors.accent
+                    }
+                } else if pressed || hovered {
                     colors.hover
                 } else {
                     colors.canvas
                 };
-                let surface = CreateSolidBrush(fill);
-                FillRect(item.hDC, &item.rcItem, surface);
-                DeleteObject(surface);
-                let border = CreateSolidBrush(if pressed || focused || hovered {
-                    colors.accent
+                let ink = if disabled {
+                    GetSysColor(COLOR_GRAYTEXT)
+                } else if primary {
+                    if theme == 1 {
+                        DARK.canvas
+                    } else {
+                        LIGHT.canvas
+                    }
                 } else {
-                    colors.border
-                });
-                FrameRect(item.hDC, &item.rcItem, border);
-                DeleteObject(border);
+                    colors.text
+                };
+                FillRect(item.hDC, &item.rcItem, brush(false));
+                let surface = CreateSolidBrush(fill);
+                let border = CreatePen(
+                    PS_SOLID,
+                    1,
+                    if primary || pressed || focused || hovered {
+                        colors.accent
+                    } else {
+                        colors.border
+                    },
+                );
+                let old_brush = SelectObject(item.hDC, surface);
+                let old_pen = SelectObject(item.hDC, border);
                 let mut rect = item.rcItem;
+                let radius = if theme == 2 { 0 } else { scale(12) };
+                RoundRect(
+                    item.hDC,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    radius,
+                    radius,
+                );
+                SelectObject(item.hDC, old_brush);
+                SelectObject(item.hDC, old_pen);
+                DeleteObject(surface);
+                DeleteObject(border);
                 let mut title = [0u16; 512];
                 let length = GetWindowTextW(item.hwndItem, title.as_mut_ptr(), title.len() as i32);
                 SetBkMode(item.hDC, TRANSPARENT as i32);
-                SetTextColor(
-                    item.hDC,
-                    if disabled {
-                        GetSysColor(COLOR_GRAYTEXT)
-                    } else {
-                        colors.text
-                    },
-                );
-                let old = SelectObject(
-                    item.hDC,
-                    system_font(GetDpiForWindow(item.hwndItem).max(96)),
-                );
-                DrawTextW(
-                    item.hDC,
-                    title.as_mut_ptr(),
-                    length,
-                    &mut rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                SetTextColor(item.hDC, ink);
+                let old = SelectObject(item.hDC, system_font(dpi));
+                let size = scale(16);
+                let gap = scale(6);
+                if let Some(icon) = icon {
+                    let width = rect.right - rect.left;
+                    let center = style == ButtonStyle::IconOnly as usize;
+                    let mut text = std::mem::zeroed();
+                    GetTextExtentPoint32W(item.hDC, title.as_ptr(), length, &mut text);
+                    let left = rect.left
+                        + if center {
+                            (width - size) / 2
+                        } else {
+                            ((width - size - gap - text.cx) / 2).max(scale(6))
+                        };
+                    DrawIconEx(
+                        item.hDC,
+                        left,
+                        rect.top + (rect.bottom - rect.top - size) / 2,
+                        icon.handle(Some(ink)),
+                        size,
+                        size,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                    rect.left = left + size + gap;
+                    rect.right -= scale(5);
+                }
+                if style != ButtonStyle::IconOnly as usize {
+                    DrawTextW(
+                        item.hDC,
+                        title.as_mut_ptr(),
+                        length,
+                        &mut rect,
+                        (if icon.is_some() { DT_LEFT } else { DT_CENTER })
+                            | DT_VCENTER
+                            | DT_SINGLELINE
+                            | DT_END_ELLIPSIS
+                            | DT_NOPREFIX,
+                    );
+                }
                 SelectObject(item.hDC, old);
                 if focused {
+                    rect = item.rcItem;
                     InflateRect(&mut rect, -3, -3);
                     DrawFocusRect(item.hDC, &rect);
                 }

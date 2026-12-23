@@ -24,16 +24,22 @@ const INFO: u16 = 11;
 const DEFAULT: u16 = 12;
 const FRAME_BACK: u16 = 13;
 const FRAME_NEXT: u16 = 14;
-const TOOLBAR: [(u16, &str, i32); 9] = [
-    (OPEN, "Open", 52),
-    (PREVIOUS, "Previous", 68),
-    (NEXT, "Next", 48),
-    (ZOOM_OUT, "−", 30),
-    (ZOOM_IN, "+", 30),
-    (FIT, "Fit", 40),
-    (ROTATE, "Rotate", 55),
-    (FULL, "Fullscreen", 78),
-    (INFO, "Info", 43),
+const TOOLBAR: [(u16, &str, i32, Icon, ButtonStyle); 9] = [
+    (OPEN, "Open", 74, Icon::Open, ButtonStyle::Primary),
+    (
+        PREVIOUS,
+        "Previous image",
+        36,
+        Icon::Left,
+        ButtonStyle::IconOnly,
+    ),
+    (NEXT, "Next image", 36, Icon::Right, ButtonStyle::IconOnly),
+    (ZOOM_OUT, "Zoom out", 36, Icon::Minus, ButtonStyle::IconOnly),
+    (ZOOM_IN, "Zoom in", 36, Icon::Plus, ButtonStyle::IconOnly),
+    (FIT, "Fit", 60, Icon::Fit, ButtonStyle::Standard),
+    (ROTATE, "Rotate", 78, Icon::Rotate, ButtonStyle::Standard),
+    (FULL, "Fullscreen", 98, Icon::Full, ButtonStyle::Standard),
+    (INFO, "Info", 63, Icon::Info, ButtonStyle::Standard),
 ];
 const PIXEL_BYTES: usize = 96 * 1024 * 1024;
 const SOURCE_BYTES: u64 = 128 * 1024 * 1024;
@@ -422,7 +428,7 @@ impl Viewer {
         if self.full.active() {
             0
         } else {
-            window.scale(42)
+            window.scale(49)
         }
     }
 
@@ -430,13 +436,13 @@ impl Viewer {
         let r = window.client();
         let visible = !self.full.active();
         let mut x = window.scale(8);
-        let unit = (r.right - window.scale(12)).min(window.scale(509)).max(0);
-        for (button, (_, _, width)) in self.tools.iter().zip(TOOLBAR) {
+        let unit = (r.right - window.scale(58)).min(window.scale(517)).max(0);
+        for (button, (_, _, width, _, _)) in self.tools.iter().zip(TOOLBAR) {
             button.get().show(visible);
-            let width = width * unit / 509;
+            let width = width * unit / 517;
             button
                 .get()
-                .place(x, window.scale(6), width, window.scale(29));
+                .place(x, window.scale(8), width, window.scale(32));
             x += width + window.scale(4);
         }
         self.status.get().show(visible);
@@ -611,6 +617,10 @@ impl Viewer {
 }
 
 impl App for Viewer {
+    fn min_size(&self) -> (i32, i32) {
+        (590, 300)
+    }
+
     fn message(&self, window: Window, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_CREATE => {
@@ -650,8 +660,8 @@ impl App for Viewer {
                 );
                 self.status
                     .set(window.child("STATIC", "Open an image or drop one here.", 0, 0, 0));
-                for (button, (id, label, _)) in self.tools.iter().zip(TOOLBAR) {
-                    button.set(window.child("BUTTON", label, id, WS_TABSTOP, 0));
+                for (button, (id, label, _, icon, style)) in self.tools.iter().zip(TOOLBAR) {
+                    button.set(window.button(label, id, icon, style));
                 }
                 window.accept_drops();
                 if let Some(path) = std::env::args_os().nth(1) {
@@ -725,7 +735,7 @@ impl App for Viewer {
 }
 
 pub fn run() {
-    feather_native::run("Feather Image", 900, 650, Viewer::default());
+    feather_native::run(Brand::Image, "Feather Image", 900, 650, Viewer::default());
 }
 
 #[cfg(test)]

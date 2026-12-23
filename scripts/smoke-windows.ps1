@@ -46,6 +46,8 @@ public static class FeatherWindow {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string path, int index, IntPtr large, IntPtr small, uint count);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [StructLayout(LayoutKind.Sequential)] private struct Contrast {
         public uint Size, Flags;
@@ -207,7 +209,11 @@ if ($AppearanceOnly) {
                 Set-ItemProperty -LiteralPath $theme -Name AppsUseLightTheme -Type DWord -Value ([int]($mode -eq 'Light'))
             }
             foreach ($exe in @('feather-text.exe', 'feather-image.exe', 'feather-files.exe', 'feather-media.exe', 'Feather-Setup.exe')) {
-                Invoke-Smoke (Join-Path $package $exe) -Check {
+                $executable = Join-Path $package $exe
+                if ([FeatherWindow]::ExtractIconEx($executable, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -lt 1) {
+                    throw "$exe has no embedded Explorer icon."
+                }
+                Invoke-Smoke $executable -Check {
                     param($window)
                     $rect = [FeatherWindow+Rect]::new()
                     if (-not [FeatherWindow]::GetWindowRect($window, [ref]$rect)) { throw 'Could not query the window rectangle.' }
