@@ -110,6 +110,25 @@ fn save(path: &Path, text: &[u16], format: Format, expected: Option<u64>) -> io:
     ))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_edit_is_preserved() {
+        let path =
+            std::env::temp_dir().join(format!("feather-text-conflict-{}.txt", std::process::id()));
+        fs::write(&path, b"original").unwrap();
+        let (_, _, original) = read(&path).unwrap();
+        fs::write(&path, b"external change").unwrap();
+
+        let attempted = "my edit".encode_utf16().collect::<Vec<_>>();
+        assert!(save(&path, &attempted, Format::default(), Some(original)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"external change");
+        fs::remove_file(path).unwrap();
+    }
+}
+
 impl Editor {
     fn make_edit(&self, window: Window) -> Window {
         let horizontal = if self.wrap.get() {
